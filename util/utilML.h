@@ -439,8 +439,6 @@ void conv2(std::vector<std::vector<std::vector<int>>> &inputMatrix, std::vector<
 // The partial results are accumulated and written to outputMatrix at outOffset, and aggregateConv() adds the channels later.
 void performConv4D(const std::vector<std::vector<std::vector<int>>> &filter3D,
                    int channelOffset,
-                   int numChannelsInChunk,
-                   int hopSize,
                    std::vector<std::vector<int>> &inputMatrix,
                    std::vector<int> &outputMatrix,
                    int numRequiredPIMRows,
@@ -594,7 +592,7 @@ void conv2(std::vector<std::vector<std::vector<int>>> &inputMatrix,
         }
       }
       int tempcol = mergedMat[0].size();
-      performConv4D(kernelMatrix[i], j, numChannelsInChunk, hopSize,
+      performConv4D(kernelMatrix[i], j,
                     mergedMat, outVector, numOfPIMRow, tempcol, j * hopSize);
     }
 
