@@ -214,7 +214,7 @@ void softmaxOnHost(const std::vector<T> &input, std::vector<double> &output)
 // The function allocates the necessary PIM objects, broadcasts filter values to PIM objects, and performs
 // element-wise multiplication followed by summation to produce the output.
 // The summed results are then copied from the PIM (device) to Host.
-void performConv(std::vector<std::vector<int>> &filterMatrix, std::vector<std::vector<int>> &inputMatrix, std::vector<int> &outputMatrix, int numRequiredPIMRows, int numRequiredPIMCol)
+void performConv(std::vector<std::vector<int>> &filterMatrix, std::vector<std::vector<int>> &inputMatrix, std::vector<int> &outputMatrix, int numRequiredPIMRows, int numRequiredPIMCol, int numRequiredPIMColOld = 0)
 {
   std::vector<int> temp;
   PimObjId filterObject = pimAlloc(PIM_ALLOC_AUTO, numRequiredPIMCol, CONV_PIM_TYPE);
@@ -222,6 +222,16 @@ void performConv(std::vector<std::vector<int>> &filterMatrix, std::vector<std::v
   {
     std::cout << "Function: " << __func__ << "Abort: pimAlloc failed for obj1" << std::endl;
     return;
+  }
+
+  // Fold any trailing slots from the previous wider chunk into [0 .. numRequiredPIMCol - 1]
+  // before resizing/copying into filterObject.
+  if (numRequiredPIMColOld > numRequiredPIMCol)
+  {
+    for (int k = numRequiredPIMCol; k < numRequiredPIMColOld && k < static_cast<int>(outputMatrix.size()); ++k)
+    {
+      outputMatrix[k % numRequiredPIMCol] += outputMatrix[k];
+    }
   }
 
   std::vector<ConvHostType> outRow16(numRequiredPIMCol, 0);
@@ -238,7 +248,7 @@ void performConv(std::vector<std::vector<int>> &filterMatrix, std::vector<std::v
   }
 
   PimObjId matrixObject = pimAllocAssociated(filterObject, CONV_PIM_TYPE);
-  if (status != PIM_OK)
+  if (matrixObject == -1)
   {
     std::cout << "Function: " << __func__ << "Abort: pimAllocAssociated failed for matrix obj = " << matrixObject << std::endl;
     return;
@@ -397,6 +407,7 @@ void conv2(std::vector<std::vector<std::vector<int>>> &inputMatrix, std::vector<
   for (int i = 0; i < kernelDepth; i++)
   {
     int tempcol = 0;
+    int tempcolOld = 0;
     std::vector<int> dstVec(outMatRow * outMatCol);
     std::vector<int> outVector(outMatRow * outMatCol * inputDepth, 0);
     for (int j = 0; j < inputDepth; j += numOfMatPerRow)
@@ -417,7 +428,8 @@ void conv2(std::vector<std::vector<std::vector<int>>> &inputMatrix, std::vector<
         }
         tempcol = mergedMat[0].size();
       }
-      performConv(kernelMatrix[i], mergedMat, outVector, numOfPIMRow, tempcol);
+      performConv(kernelMatrix[i], mergedMat, outVector, numOfPIMRow, tempcol, tempcolOld);
+      tempcolOld = tempcol;
     }
     int hopSize = outMatCol * outMatRow;
     aggregateConv(outVector, dstVec, hopSize);
