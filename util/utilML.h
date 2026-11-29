@@ -300,7 +300,9 @@ void performConvONCNN(std::vector<std::vector<int>> &filterMatrix, std::vector<s
 //
 //       gridRows = 256 groups ("PE rows"), each group has gridCols = 16 PEs ("PE columns")
 //
-//       PE number  =  filterRow * 16 + windowColumn
+//       //       PE number = filterRow * activeCols + windowColumn   (activeCols = windows really present in the pass, <= 16)
+//   * Only the ACTIVE PEs of a pass get PIM objects and data; idle PEs are simply not allocated.
+//     (Power gating is approximated per PE: the perf model charges only the cores that hold an object.)
 //
 //       PEs   0..15   -> filter 0 of the block, IFM windows 0..15 of the block
 //       PEs  16..31   -> filter 1 of the block, IFM windows 0..15 of the block
@@ -809,6 +811,48 @@ inline OncnnIdleTrafficLogger &oncnnGetTrafficLogger()
   return logger;
 }
 
+// The three PIM objects of ONE (window block, filter block) pair.
+// They are sized for the ACTIVE PEs of that pair only, so idle PEs get no data and no core.
+struct OncnnPairObjects
+{
+  PimObjId ifm = -1;
+  PimObjId flt = -1;
+  PimObjId acc = -1;
+};
+
+inline void oncnnFreePairObjects(OncnnPairObjects &objs)
+{
+  if (objs.acc != -1)
+    pimFree(objs.acc);
+  if (objs.flt != -1)
+    pimFree(objs.flt);
+  if (objs.ifm != -1)
+    pimFree(objs.ifm);
+  objs.ifm = -1;
+  objs.flt = -1;
+  objs.acc = -1;
+}
+
+// ifm / filter: activePEs x 16 int16 values. acc: one int64 per PE (a group of 16 lanes).
+// flt and acc are allocated ASSOCIATED with ifm, so they sit on the same cores.
+inline bool oncnnAllocPairObjects(uint64_t activePEs, OncnnPairObjects &objs)
+{
+  const uint64_t elements = activePEs * kOnCnnLanes;
+  objs.ifm = pimAlloc(PIM_ALLOC_AUTO, elements, PIM_INT16);
+  if (objs.ifm == -1)
+  {
+    return false;
+  }
+  objs.flt = pimAllocAssociated(objs.ifm, PIM_INT16);
+  objs.acc = pimAllocAssociatedGrouped(objs.ifm, PIM_INT64, kOnCnnLanes);
+  if (objs.flt == -1 || objs.acc == -1)
+  {
+    oncnnFreePairObjects(objs);
+    return false;
+  }
+  return true;
+}
+
 // Core ON-CNN convolution (Algorithm 3 / Eq. 6 / Eq. 10).
 // Steps: requantize -> make the layer plan -> allocate PIM objects -> filter blocks -> window blocks -> tiles.
 void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
@@ -877,24 +921,6 @@ void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
   // sits in the same core, which is what makes the MAC valid.
   // ---------------------------------------------------------------------------------------------
   const uint64_t vectorElements = (uint64_t)plan.gridPEs * kOnCnnLanes;
-  PimObjId ifmVector = pimAlloc(PIM_ALLOC_AUTO, vectorElements, PIM_INT16);
-  if (ifmVector == -1)
-  {
-    std::cout << "ON-CNN Abort: pimAlloc failed for ifmVector" << std::endl;
-    return;
-  }
-  PimObjId filterVector = pimAllocAssociated(ifmVector, PIM_INT16);
-  PimObjId accVector = pimAllocAssociatedGrouped(ifmVector, PIM_INT64, kOnCnnLanes);
-  if (filterVector == -1 || accVector == -1)
-  {
-    std::cout << "ON-CNN Abort: could not allocate filterVector / accVector" << std::endl;
-    pimFree(ifmVector);
-    if (filterVector != -1)
-      pimFree(filterVector);
-    if (accVector != -1)
-      pimFree(accVector);
-    return;
-  }
 
   // Host-side copies of the three objects. We fill them and then copy them to the PIM objects.
   std::vector<int16_t> ifmHost(vectorElements, 0);
@@ -988,44 +1014,43 @@ void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
     // f = number of the FIRST filter of the current filter block (the block holds filters f .. f+R-1)
     for (int f = 0; f < Cout; f += R)
     {
-      // Count active vs. idle PEs in this (window block, filter block) pass
-      const int activeRowsInPass = std::max(0, std::min(R, Cout - f));
-      const int activeColsInPass = std::max(0, std::min(C, totalWindows - w));
+      // Only the ACTIVE PEs of this pass get data and cores: activeRowsInPass filters x activeColsInPass windows.
+      // They are numbered pe = filterRow * activeColsInPass + windowColumn, so they are always PE 0 .. activePEs-1.
+      // PEs never talk to each other, so this compact numbering gives the same results as the full 256 x 16 grid.
+      const int activeRowsInPass = std::min(R, Cout - f);
+      const int activeColsInPass = std::min(C, totalWindows - w);
       const uint64_t activePEsInPass = (uint64_t)activeRowsInPass * (uint64_t)activeColsInPass;
-      const uint64_t idlePEsInPass = (uint64_t)plan.gridPEs - activePEsInPass;
+      const uint64_t activeElements = activePEsInPass * M;
 
-      // Start of one (window block, filter block) pair: all 4096 PEs begin with an accumulator of 0.
-      // Each PE will sum up, chunk after chunk, ONE output value OUT[filter][window].
-      if (pimCopyHostToDevice((void *)accZeros.data(), accVector, 0, plan.gridPEs) != PIM_OK)
+      OncnnPairObjects pairObjects;
+      if (!oncnnAllocPairObjects(activePEsInPass, pairObjects))
+      {
+        std::cout << "ON-CNN Abort: could not allocate the PIM objects of this pass (w=" << w << ", f=" << f << ")" << std::endl;
+        return;
+      }
+
+      // Start of one (window block, filter block) pair: every ACTIVE PE begins with an accumulator of 0.
+      if (pimCopyHostToDevice((void *)accZeros.data(), pairObjects.acc, 0, activePEsInPass) != PIM_OK)
       {
         std::cout << "ON-CNN Abort: resetting the accumulators failed" << std::endl;
-        pimFree(ifmVector);
-        pimFree(filterVector);
-        pimFree(accVector);
+        oncnnFreePairObjects(pairObjects);
         return;
       }
       layerUsefulAccResetH2D += activePEsInPass * sizeof(int64_t);
-      layerIdlePeAccResetH2D += idlePEsInPass * sizeof(int64_t);
 
-      // c = position in the flattened window of the FIRST value of the current chunk.
-      // One iteration = one chunk of M = 16 values = one MAC run of every PE.
       for (int c = 0; c < windowLength; c += M)
       {
-        // STEP 1: fill ifmVector and filterVector, PE after PE, 16 values per PE.
-        //   PE number = filterRow * C + windowColumn      (filterRow 0..R-1, windowColumn 0..C-1)
-        //   PE (filterRow, windowColumn) gets
-        //     in ifmVector   : values c .. c+15 of the flattened IFM window number  w + windowColumn  (same window in every row)
-        //     in filterVector: values c .. c+15 of the flattened filter number      f + filterRow     (same filter in every column)
-        //   A PE with no real window (w + windowColumn >= Hout*Wout) or no real filter (f + filterRow >= Cout)
-        //   gets zeros, and so do values behind the end of the window (last chunk).
-        for (int filterRow = 0; filterRow < R; ++filterRow)
+        // STEP 1: fill ifmHost and filterHost for the active PEs only, 16 values per PE.
+        //   PE (filterRow, windowColumn) gets values c .. c+15 of flattened window (w + windowColumn)
+        //   and values c .. c+15 of flattened filter (f + filterRow).
+        //   Only values behind the end of the window (last chunk) are zero-filled.
+        for (int filterRow = 0; filterRow < activeRowsInPass; ++filterRow)
         {
           const int filterIndex = f + filterRow;
-          for (int windowColumn = 0; windowColumn < C; ++windowColumn)
+          for (int windowColumn = 0; windowColumn < activeColsInPass; ++windowColumn)
           {
             const int windowIndex = w + windowColumn;
-            const int pe = filterRow * C + windowColumn;
-            const bool isPeActive = (windowIndex < totalWindows) && (filterIndex < Cout);
+            const int pe = filterRow * activeColsInPass + windowColumn;
 
             for (int lane = 0; lane < M; ++lane)
             {
@@ -1034,25 +1059,15 @@ void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
               int16_t filterValue = 0;
               if (position < windowLength)
               {
-                if (windowIndex < totalWindows)
-                {
-                  ifmValue = flatWindows[windowIndex][position];
-                }
-                if (filterIndex < Cout)
-                {
-                  filterValue = flatFilters[filterIndex][position];
-                }
+                ifmValue = flatWindows[windowIndex][position];
+                filterValue = flatFilters[filterIndex][position];
               }
               ifmHost[(size_t)pe * M + lane] = ifmValue;
               filterHost[(size_t)pe * M + lane] = filterValue;
 
-              // Each lane transfers 2 bytes for ifmVector + 2 bytes for filterVector = 4 bytes H2D
+              // Each lane transfers 2 bytes for the ifm + 2 bytes for the filter = 4 bytes H2D
               constexpr uint64_t kBytesPerLanePair = 2 * sizeof(int16_t);
-              if (!isPeActive)
-              {
-                layerIdlePeIfmFiltH2D += kBytesPerLanePair;
-              }
-              else if (position >= windowLength)
+              if (position >= windowLength)
               {
                 layerTailLaneIfmFiltH2D += kBytesPerLanePair;
               }
@@ -1063,80 +1078,41 @@ void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
             }
           }
         }
-        // --- VERIFICATION CHECK INSIDE THE CHUNK LOOP (right before pimCopyHostToDevice) ---
-        const int activeFilterRows = std::max(0, std::min(R, Cout - f));
-        const size_t firstIdleIdx = (size_t)activeFilterRows * C * M; // 256 when activeFilterRows == 1
 
-        // 1. Check that all idle PE rows (from firstIdleIdx to 4096*16 - 1) are zero-filled
-        size_t nonZeroInIdleRows = 0;
-        for (size_t idx = firstIdleIdx; idx < vectorElements; ++idx)
-        {
-          if (filterHost[idx] != 0)
-          {
-            ++nonZeroInIdleRows;
-          }
-        }
-        if (nonZeroInIdleRows > 0)
-        {
-          std::cout << "ERROR: Found " << nonZeroInIdleRows << " non-zero elements in idle PE rows!" << std::endl;
-        }
-        // Print the result for this chunk
-        // std::cout << "[DEBUG] Chunk " << c << " | Active Rows: " << activeFilterRows
-        //           << " | First Idle Index: " << firstIdleIdx
-        //           << " | Non-Zero in Idle Rows: " << nonZeroInIdleRows << std::endl;
-
-        // STEP 2: copy both vectors into the subarrays, then ONE MAC run on all PEs at once:
-        //   acc[pe] += IN[c .. c+M-1] . W[f][c .. c+M-1]     (16 multiplications, summed, added to the accumulator)
-        // This is the line  OUT[f][w] += IN[c] x W[f][c]  of Algorithm 3, executed for 256 filters x 16 windows x 16 values.
-        if (pimCopyHostToDevice((void *)ifmHost.data(), ifmVector, 0, vectorElements) != PIM_OK ||
-            pimCopyHostToDevice((void *)filterHost.data(), filterVector, 0, vectorElements) != PIM_OK ||
-            pimONCNNMac(ifmVector, filterVector, accVector) != PIM_OK)
+        // STEP 2: copy only the active part, then ONE MAC run on the active PEs.
+        if (pimCopyHostToDevice((void *)ifmHost.data(), pairObjects.ifm, 0, activeElements) != PIM_OK ||
+            pimCopyHostToDevice((void *)filterHost.data(), pairObjects.flt, 0, activeElements) != PIM_OK ||
+            pimONCNNMac(pairObjects.ifm, pairObjects.flt, pairObjects.acc) != PIM_OK)
         {
           std::cout << "ON-CNN Abort: copy or MAC failed (w=" << w << ", f=" << f << ", c=" << c << ")" << std::endl;
-          pimFree(ifmVector);
-          pimFree(filterVector);
-          pimFree(accVector);
+          oncnnFreePairObjects(pairObjects);
           return;
         }
       } // end of the c loop: every accumulator now holds the complete dot product of its filter and window
 
-      // STEP 3: read the 4096 accumulators back and store them as OUT[f + filterRow][window w + windowColumn].
-      // PEs of idle rows (filter number >= Cout) and idle columns (window number >= Hout*Wout) are skipped.
-      if (pimCopyDeviceToHost(accVector, (void *)accHost.data(), 0, plan.gridPEs) != PIM_OK)
+      // STEP 3: read back only the accumulators of the active PEs.
+      if (pimCopyDeviceToHost(pairObjects.acc, (void *)accHost.data(), 0, activePEsInPass) != PIM_OK)
       {
         std::cout << "ON-CNN Abort: reading the accumulators failed" << std::endl;
-        pimFree(ifmVector);
-        pimFree(filterVector);
-        pimFree(accVector);
+        oncnnFreePairObjects(pairObjects);
         return;
       }
       layerUsefulAccReadD2H += activePEsInPass * sizeof(int64_t);
-      layerIdlePeAccReadD2H += idlePEsInPass * sizeof(int64_t);
 
-      for (int filterRow = 0; filterRow < R; ++filterRow)
+      for (int filterRow = 0; filterRow < activeRowsInPass; ++filterRow)
       {
         const int filterIndex = f + filterRow;
-        if (filterIndex >= Cout)
-        {
-          break; // idle PE rows
-        }
-        for (int windowColumn = 0; windowColumn < C; ++windowColumn)
+        for (int windowColumn = 0; windowColumn < activeColsInPass; ++windowColumn)
         {
           const int windowIndex = w + windowColumn;
-          if (windowIndex >= totalWindows)
-          {
-            break; // idle PE columns
-          }
-          const int64_t value = accHost[filterRow * C + windowColumn];
+          const int64_t value = accHost[filterRow * activeColsInPass + windowColumn];
           resultMatrix64[filterIndex][windowIndex / plan.outputWidth][windowIndex % plan.outputWidth] = value;
         }
       }
+
+      oncnnFreePairObjects(pairObjects);
     } // end of the f loop
   } // end of the w loop
-
-  pimFree(ifmVector);
-  pimFree(filterVector);
-  pimFree(accVector);
 
   // Record this layer's useful vs. idle-PE zero traffic in the logger
   oncnnGetTrafficLogger().recordLayer(

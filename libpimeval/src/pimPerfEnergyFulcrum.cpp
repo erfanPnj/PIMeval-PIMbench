@@ -196,8 +196,9 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
     const uint64_t groupsPerRegionMax = std::max<uint64_t>(1, maxElementsPerRegion / kLanes);
     const uint64_t numCoresAvail = obj.getNumCoreAvailable();
 
-    // All available cores in the scaled RAM config are active and share the PE groups evenly
-    const uint64_t activeCores = numCoresAvail;
+    // Only the cores that actually hold part of the operand objects are active (per-core power gating approximation).
+    // For a full-size object this equals numCoresAvail, so full passes cost exactly what they cost before.
+    const uint64_t activeCores = std::max<uint64_t>(1, obj.getNumCoresUsed());
     const uint64_t groupsPerCore = std::max<uint64_t>(1, (totalGroups + activeCores - 1) / activeCores);
     const uint64_t passes = (groupsPerCore + groupsPerRegionMax - 1) / groupsPerRegionMax;
 
@@ -209,14 +210,15 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
     const char *logEnv = std::getenv("ONCNN_LOG_DETAILS");
     if (logEnv && std::atoi(logEnv) > 0)
     {
-      std::printf("[ONCNN_MAC] numCoresAvail: %llu | activeCores: %llu | totalGroups: %llu | groupsPerCore: %llu | k: %llu | passes: %llu | waves: %.1f\n",
+      std::printf("[ONCNN_MAC] numCoresAvail: %llu | activeCores: %llu | totalGroups: %llu | groupsPerCore: %llu | k: %llu | passes: %llu | waves: %.1f | coresUsed: %llu\n",
                   (unsigned long long)numCoresAvail,
                   (unsigned long long)activeCores,
                   (unsigned long long)totalGroups,
                   (unsigned long long)groupsPerCore,
                   (unsigned long long)k,
                   (unsigned long long)passes,
-                  waves);
+                  waves,
+                  (unsigned long long)obj.getNumCoresUsed());
     }
 
     // PE compute time (PE clock)

@@ -28,8 +28,8 @@
 //!   - Intentionally NOT modeled in this perf/energy class or handled host-side:
 //!     1) Requantization to int16 is performed on the host per layer (dynamic percentile shift).
 //!     2) ReLU and MaxPooling are executed outside conv2ONCNN rather than on the paper's PPU..
-//!     3) Tile and column power gating (Sec. IV-D, Tables 3-4) are not subtracted in the
-//!        energy model; all configured cores in the scaled RAM config are charged.
+//!     3) Tile and column power gating (Sec. IV-D, Tables 3-4) is approximated per core: only cores that hold
+//!        an operand object are charged (obj.getNumCoresUsed()). The paper gates per tile and column, not per PE.
 class pimPerfEnergyFulcrum : public pimPerfEnergyBase
 {
 public:
@@ -101,7 +101,7 @@ protected:
   unsigned m_oncnnDeltaM = 3;           // delta_M: 3 (OSSM / SS default) or 2 (OSPM / SP)
   unsigned m_oncnnDeltaA = 2;           // delta_A: online adder delay (2 cycles, Sec. III-A3)
   unsigned m_oncnnPa = 16;              // Pa: activation precision in bits (paper: 16)
-  unsigned m_oncnnPEsPerCore = 4;       // k: ON-CNN PEs per Fulcrum core
+  unsigned m_oncnnPEsPerCore = 1;       // k: ON-CNN PEs per Fulcrum core
   unsigned m_oncnnPortBits = 128;       // default 128 bits/cycle walker->PE port; 0 = ideal (paper)
   bool m_oncnnChargeRowAccess = true;   // default true (charge DRAM row rd/wr); false = paper Eq. 10
   bool m_oncnnChargeDestWrite = true;   // only used when m_oncnnChargeRowAccess / energy

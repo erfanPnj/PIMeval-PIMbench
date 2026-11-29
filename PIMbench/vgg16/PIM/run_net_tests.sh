@@ -32,6 +32,8 @@ run_case () {
     bad "$name  (placement warning: wrong CFG for ONCNN_PES_PER_CORE=1)"
   elif [ "$got" != "$want" ]; then
     bad "$name  (pimONCNNMac calls: expected $want, simulator counted '$got')"
+  elif ! echo "$out" | grep -q "Pure Idle-PE H2D Zeros     : 0 B"; then
+    bad "$name  (idle-PE zeros were still sent)"
   else
     ok "$name  [$got MAC calls]"
   fi
