@@ -376,7 +376,7 @@ inline bool oncnnIsVariantSP()
 // Number of ON-CNN PEs per PIM core (must match ONCNN_PES_PER_CORE in the perf model, default 4)
 inline int oncnnPEsPerCore()
 {
-  long val = oncnnEnvLong("ONCNN_PES_PER_CORE", 4);
+  long val = oncnnEnvLong("ONCNN_PES_PER_CORE", 1);
   if (val < 1)
   {
     val = 1;
