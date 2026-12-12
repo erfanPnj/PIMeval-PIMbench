@@ -1,4 +1,4 @@
-# Makefile: C++ version of vgg16 and test_net
+# Makefile: C++ version of vgg16 (tests live in the test/ folder)
 # Copyright (c) 2024 University of Virginia
 # This file is licensed under the MIT License.
 # See the LICENSE file in the root of this repository for more details.
@@ -21,34 +21,34 @@ ifeq ($(COMPILE_WITH_JPEG), 1)
     LDFLAGS += -ljpeg
 endif
 
-# Define both executables
-EXECS := vgg16.out test_net.out baseline_vgg16.out test_conv.out small_3D_benchmark.out small_4D_benchmark.out
+# Executables built in this folder (the test executables are built in test/)
+EXECS := vgg16.out baseline_vgg16.out
 
+# Options that must be forwarded to the Makefile inside test/
+TEST_MAKE_ARGS = USE_OPENMP=$(USE_OPENMP) COMPILE_WITH_JPEG=$(COMPILE_WITH_JPEG)
+
+.PHONY: tests run_tests
+
+# Same behaviour as before: building also builds the test executables, now inside test/
 debug perf dramsim3_integ: $(EXECS)
+	$(MAKE) -C test $@ $(TEST_MAKE_ARGS)
+
+# Build only the test executables
+tests:
+	$(MAKE) -C test perf $(TEST_MAKE_ARGS)
+
+# Build and run the test suites (pass CFG=/path/to/config.cfg)
+run_tests:
+	$(MAKE) -C test run_tests $(TEST_MAKE_ARGS) CFG=$(CFG)
 
 # Rule for vgg16
 vgg16.out: vgg16.cpp $(DEPS)
-	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
-
-# Rule for test_net
-test_net.out: test_net.cpp $(DEPS)
 	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
 
 # Rule for baseline vgg16
 baseline_vgg16.out: baseline_vgg16.cpp $(DEPS)
 	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
 
-# Rule for test conv layer
-test_conv.out: test_conv.cpp $(DEPS)
-	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
-
-	# Rule for test conv layer
-small_3D_benchmark.out: small_3D_benchmark.cpp $(DEPS)
-	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
-
-	# Rule for test conv layer
-small_4D_benchmark.out: small_4D_benchmark.cpp $(DEPS)
-	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
-
 clean:
 	rm -rf $(EXECS) *.dSYM
+	$(MAKE) -C test clean

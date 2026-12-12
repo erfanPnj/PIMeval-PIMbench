@@ -37,11 +37,11 @@ public:
   {
     // Sweep & paper-alignment knobs (no recompile needed):
     //   ONCNN_VARIANT      : SS (default: dM=3, clk=1.2ns, C_SOP=47) or SP (dM=2, clk=1.1ns, C_SOP=46)
-    //   ONCNN_PES_PER_CORE : k, ON-CNN PEs per PIM core                     (default 4)
+    //   ONCNN_PES_PER_CORE : k, ON-CNN PEs per PIM core                     (default 1)
     //   ONCNN_DELTA_M      : override online delay of multiplier            (default from ONCNN_VARIANT)
     //   ONCNN_PA           : activation precision Pa in bits                (default 16, paper Sec. IV-B)
     //   ONCNN_CLK_NS       : override PE clock period in ns                 (default from ONCNN_VARIANT)
-    //   ONCNN_PORT_BITS    : walker->PE bits/cycle; 0 = ideal unthrottled   (default 128)
+    //   ONCNN_PORT_BITS    : walker->intermediate register bits/cycle; 0 = ideal unthrottled   (default 128)
     //   ONCNN_ROW_ACCESS   : 1 = charge DRAM row rd/wr latency, 0 = Eq. 10  (default 1 / true)
     auto envLong = [](const char *name, long def, long minV) -> long
     {
@@ -102,7 +102,7 @@ protected:
   unsigned m_oncnnDeltaA = 2;           // delta_A: online adder delay (2 cycles, Sec. III-A3)
   unsigned m_oncnnPa = 16;              // Pa: activation precision in bits (paper: 16)
   unsigned m_oncnnPEsPerCore = 1;       // k: ON-CNN PEs per Fulcrum core
-  unsigned m_oncnnPortBits = 128;       // default 128 bits/cycle walker->PE port; 0 = ideal (paper)
+  unsigned m_oncnnPortBits = 128;       // default 128 bits/cycle walker->intermediate register port; 0 = ideal
   bool m_oncnnChargeRowAccess = true;   // default true (charge DRAM row rd/wr); false = paper Eq. 10
   bool m_oncnnChargeDestWrite = true;   // only used when m_oncnnChargeRowAccess / energy
 };
