@@ -1005,6 +1005,12 @@ PimStatus pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest)
   return ok ? PIM_OK : PIM_ERROR;
 }
 
+PimStatus pimONCNNAccWriteback(PimObjId acc)
+{
+  bool ok = pimSim::get()->pimONCNNAccWriteback(acc);
+  return ok ? PIM_OK : PIM_ERROR;
+}
+
 PimStatus pimONCNNLoadOperands(PimObjId ifmObj, PimObjId fltObj, const void *ifmUnique, const void *fltUnique, unsigned curF, unsigned curW)
 {
   bool ok = pimSim::get()->pimONCNNLoadOperands(ifmObj, fltObj, ifmUnique, fltUnique, curF, curW);

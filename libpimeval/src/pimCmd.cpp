@@ -105,6 +105,7 @@ pimCmd::getName(PimCmdEnum cmdType, const std::string &suffix)
       {PimCmdEnum::OFC, "ofc"},
       {PimCmdEnum::OA_REDUCE, "oa_reduce"},
       {PimCmdEnum::ONCNN_MAC, "oncnn_mac"},
+      {PimCmdEnum::ONCNN_ACC_WB, "oncnn_acc_wb"},
       {PimCmdEnum::ONCNN_LOAD_OPERANDS, "oncnn_load_operands"}};
   auto it = cmdNames.find(cmdType);
   return it != cmdNames.end() ? it->second + suffix : "unknown";
@@ -1165,6 +1166,47 @@ bool pimCmdONCNNMac::updateStats() const
   const pimObjInfo &objDest = m_device->getResMgr()->getObjInfo(m_dest);
   pimeval::perfEnergy mPerfEnergy = pimSim::get()->getPerfEnergyModel()->getPerfEnergyForFunc2(m_cmdType, objSrc1, objSrc2, objDest);
   pimSim::get()->getStatsMgr()->recordCmd(getName(objSrc1.getDataType(), objSrc1.isVLayout()), mPerfEnergy);
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN accumulator write-back - execute
+bool pimCmdONCNNAccWB::execute()
+{
+  if (m_debugCmds)
+  {
+    std::printf("PIM-Cmd: %s (acc obj id %d)\n", getName().c_str(), m_acc);
+  }
+  if (!sanityCheck())
+  {
+    return false;
+  }
+  // No data movement: the acc object already holds the final values.
+  updateStats();
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN accumulator write-back - sanity check
+bool pimCmdONCNNAccWB::sanityCheck() const
+{
+  pimResMgr *resMgr = m_device->getResMgr();
+  if (!isValidObjId(resMgr, m_acc))
+  {
+    return false;
+  }
+  if (!resMgr->getObjInfo(m_acc).isGrouped())
+  {
+    std::printf("PIM-Error: PIM command %s requires an acc object allocated with pimAllocAssociatedGrouped\n", getName().c_str());
+    return false;
+  }
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN accumulator write-back - update stats
+bool pimCmdONCNNAccWB::updateStats() const
+{
+  const pimObjInfo &objAcc = m_device->getResMgr()->getObjInfo(m_acc);
+  pimeval::perfEnergy mPerfEnergy = pimSim::get()->getPerfEnergyModel()->getPerfEnergyForFunc1(m_cmdType, objAcc, objAcc);
+  pimSim::get()->getStatsMgr()->recordCmd(getName(objAcc.getDataType(), objAcc.isVLayout()), mPerfEnergy);
   return true;
 }
 

@@ -1409,6 +1409,14 @@ bool pimSim::pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest)
   return m_device->executeCmd(std::move(cmd));
 }
 
+bool pimSim::pimONCNNAccWriteback(PimObjId acc)
+{
+  if (!isValidDevice())
+    return false;
+  std::unique_ptr<pimCmd> cmd = std::make_unique<pimCmdONCNNAccWB>(acc);
+  return m_device->executeCmd(std::move(cmd));
+}
+
 bool pimSim::pimONCNNLoadOperands(PimObjId ifmObj, PimObjId fltObj, const void *ifmUnique, const void *fltUnique, unsigned curF, unsigned curW)
 {
   pimPerfMon perfMon("pimCopyMainToDevice");

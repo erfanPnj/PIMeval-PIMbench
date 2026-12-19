@@ -95,14 +95,14 @@ int main(int argc, char *argv[])
 
     // Dimensions of the input matrix: 3 x 4 x 4
     int imageDepth = 3;
-    int imageHeight = 4;
-    int imageWidth = 4;
+    int imageHeight = 224;
+    int imageWidth = 224;
 
     // Dimensions of the 4D kernel matrix: 4 x 3 x 2 x 2
-    int kernelDepth = 4;
+    int kernelDepth = 64;
     int kernelChannels = imageDepth;
-    int kernelHeight = 2;
-    int kernelWidth = 2;
+    int kernelHeight = 3;
+    int kernelWidth = 3;
 
     // Convolution parameters
     int stride = 1;
@@ -143,7 +143,7 @@ int main(int argc, char *argv[])
                   << kernelMatrix[0][0][0].size() << std::endl;
     }
 
-    conv2(inputMatrix, kernelMatrix, resultMatrix, stride, padding);
+    conv2(inputMatrix, kernelMatrix, resultMatrix, stride, 1);
 
     if (params.moreDebugPrints == true)
     {

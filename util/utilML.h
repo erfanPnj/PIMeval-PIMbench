@@ -243,7 +243,7 @@ void performConv(std::vector<std::vector<int>> &filterMatrix, std::vector<std::v
 }
 
 // ON-CNN Data Path Implementation
-// Simulates the specific data path: PISO -> OSSM -> OA Tree -> OFC -> Accumulator
+// Simulates the specific data path (walkers as PISO): OSSM -> OA Tree -> OFC -> Accumulator
 void performConvONCNN(std::vector<std::vector<int>> &filterMatrix, std::vector<std::vector<int>> &inputMatrix, std::vector<int> &outputMatrix, int numRequiredPIMRows, int numRequiredPIMCol)
 {
   // safe initialization of outputMatrix to avoid undefined behavior in case of early return
@@ -1089,6 +1089,16 @@ void conv2ONCNN(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
           return;
         }
       } // end of the c loop: every accumulator now holds the complete dot product of its filter and window
+
+      // Write the finished accumulators from the PEs into the acc object rows (once per block)
+      // This api is responsible for counting acc read energy and delay
+      // it is separated from pimONCNNMac because acc read DOES NOT always happen in every chunk. A PE may have multiple chunks
+      if (pimONCNNAccWriteback(pairObjects.acc) != PIM_OK)
+      {
+        std::cout << "ON-CNN Abort: accumulator write-back failed" << std::endl;
+        oncnnFreePairObjects(pairObjects);
+        return;
+      }
 
       // STEP 3: read back only the accumulators of the active PEs.
       if (pimCopyDeviceToHost(pairObjects.acc, (void *)accHost.data(), 0, activePEsInPass) != PIM_OK)

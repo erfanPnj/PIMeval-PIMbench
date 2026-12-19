@@ -97,6 +97,7 @@ enum class PimCmdEnum
 
   // fused implementation instead of separated ossm, oa tree and ofc units
   ONCNN_MAC,
+  ONCNN_ACC_WB,
   ONCNN_LOAD_OPERANDS,
 
   // BitSIMD v-layout commands
@@ -649,6 +650,22 @@ private:
   PimObjId m_dest;
 };
 
+//! @class  pimCmdONCNNAccWB
+//! @brief  Pim CMD: ON-CNN accumulator write-back. No functional effect (pimCmdONCNNMac already
+//!         accumulated into the acc object); only charges the once-per-block row write of the PE accumulators.
+class pimCmdONCNNAccWB : public pimCmd
+{
+public:
+  pimCmdONCNNAccWB(PimObjId acc) : pimCmd(PimCmdEnum::ONCNN_ACC_WB), m_acc(acc) {}
+  virtual ~pimCmdONCNNAccWB() {}
+  virtual bool execute() override;
+  virtual bool sanityCheck() const override;
+  virtual bool updateStats() const override;
+
+private:
+  PimObjId m_acc;
+};
+
 //! @class  pimCmdONCNNLoadOperands
 //! @brief  Pim CMD: Expand unique ON-CNN window/filter 16-lane vectors into per-PE layout
 //!         (pe = filt * curW + win) inside the simulator and charge H2D copy for unique bytes only.
@@ -676,7 +693,6 @@ private:
   unsigned m_curF = 0;
   unsigned m_curW = 0;
 };
-
 
 //! @class  pimCmdReduction
 //! @brief  Pim CMD: Reduction non-ranged/ranged

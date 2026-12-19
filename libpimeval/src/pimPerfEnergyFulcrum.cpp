@@ -136,6 +136,23 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc1(PimCmdEnum cmdType, const pimObjInfo
     mjEnergy = 999999999.9;
     printf("PIM-Warning: Perf energy model not available for PIM command %s\n", pimCmd::getName(cmdType, "").c_str());
     break;
+  case PimCmdEnum::ONCNN_ACC_WB:
+  {
+    // Once per (w,f) block: every active PE flushes its 64-bit accumulator into the acc object's rows.
+    // numPass = number of rows (regions) of the acc object per core.
+    const uint64_t activeCores = std::max<uint64_t>(1, obj.getNumCoresUsed());
+
+    const double rows = numPass;
+    msRead = 0.0;
+    msALU = 0.0;
+    msWrite = (m_oncnnChargeRowAccess && m_oncnnChargeDestWrite) ? m_tW * rows : 0.0;
+    msRuntime = msWrite;
+    mjEnergy = (m_oncnnChargeRowAccess && m_oncnnChargeDestWrite) ? activeCores * rows * m_eAP : 0.0;
+    mjEnergy += obj.getNumElements() * std::ceil((double)bitsPerElement / m_fulcrumAluBitWidth) * m_fulcrumShiftEnergy; // result words leaving the PEs
+    mjEnergy += m_pBChip * m_numChipsPerRank * m_numRanks * msRuntime;
+    totalOp = 0;
+    break;
+  }
   default:
     printf("PIM-Warning: Perf energy model not available for PIM command %s\n", pimCmd::getName(cmdType, "").c_str());
     break;
@@ -222,11 +239,10 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
     }
 
     // PE compute time (PE clock)
-    // Note: the 16 1-bit shifts of the intermediate registers occur inside the first 16 cycles of cyclesPerGroup (0 extra cycles).
+    // Walkers act as PISO, so the 1-bit serial shifts occur inside the first cycles of cyclesPerGroup (0 extra cycles).
     const double peMs = waves * cyclesPerGroup * m_oncnnClkMs;
 
-    // walker -> intermediate register port limit (port clock); it is for both walkers (ifm walker + filter walker)
-    // intermediate register is hard-wired (16 wires to MSBs of each 16-bit input) to PE lanes and is shifted one-bit per cycle
+    // walker -> PE PISO port limit (port clock); covers both IFM and filter walkers
     const double bitsPerGroup = 2.0 * kLanes * bitsPerElement;
     double portMs = 0.0;
     if (m_oncnnPortBits > 0)
@@ -234,31 +250,19 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
       const double portTransfers = groupsPerCore * std::ceil(bitsPerGroup / m_oncnnPortBits);
       portMs = portTransfers * m_oncnnPortClkMs;
     }
-    // Single-buffered intermediate registers: walkers must finish loading before PE starts shifting bits out.
-    // (Change back to std::max(peMs, portMs) if modeling double-buffered / ping-pong intermediate registers.)
+
     msALU = portMs + peMs;
 
-    // DRAM row access time (enabled by default: m_oncnnChargeRowAccess == true)
+    // ONCNN_MAC: acc lives in the PE between calls, so only IFM + filter rows are activated
     msRead = m_oncnnChargeRowAccess ? 2 * m_tR * passes : 0.0;
-    msWrite = (m_oncnnChargeRowAccess && m_oncnnChargeDestWrite) ? m_tW * passes : 0.0;
+    msWrite = 0.0;
     msRuntime = msRead + msWrite + msALU;
 
-    // Intermediate register shift energy (2 registers per PE group: IFM + Filter)
-    // Each register holds (kLanes * bitsPerElement) = 256 bits and shifts 1 bit/cycle for bitsPerElement = 16 cycles.
-
-    // TODO: check if this energy is valid
-    constexpr double kInterRegEnergyPerBitShiftMj = 1.5e-11; // ~15 fJ per flip-flop bit shift
-
-    const double interRegBits = (double)kLanes * bitsPerElement;
-    const double interRegShifts = (double)bitsPerElement;
-    const double interRegEnergyPerGroupMj = 2.0 * interRegShifts * interRegBits * kInterRegEnergyPerBitShiftMj;
-
-    // Energy: row activations + walker shifts + intermediate register shifts + PE energy + background (charges all activeCores)
-    const double rowOpsPerPass = m_oncnnChargeDestWrite ? 3.0 : 2.0;
-    const double wordsPerGroup = std::ceil(bitsPerGroup / m_fulcrumAluBitWidth) + 1; // +1 result word
+    // Energy: row activations + walker shifts + PE energy + background (charges all activeCores)
+    const double rowOpsPerPass = 2.0; // ifm + filter row, no dest write
+    const double wordsPerGroup = std::ceil(bitsPerGroup / m_fulcrumAluBitWidth);
     mjEnergy = activeCores * passes * rowOpsPerPass * m_eAP;
     mjEnergy += totalGroups * wordsPerGroup * m_fulcrumShiftEnergy;
-    mjEnergy += totalGroups * interRegEnergyPerGroupMj;
     mjEnergy += totalGroups * m_oncnnGroupEnergyMj;
     mjEnergy += m_pBChip * m_numChipsPerRank * m_numRanks * msRuntime;
 
