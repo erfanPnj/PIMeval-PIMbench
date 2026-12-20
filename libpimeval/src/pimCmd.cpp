@@ -1279,15 +1279,11 @@ bool pimCmdONCNNMacBcast::updateStats() const
 {
   const pimObjInfo &objSrc = m_device->getResMgr()->getObjInfo(m_src);
   const pimObjInfo &objDest = m_device->getResMgr()->getObjInfo(m_dest);
-  // Compute part: same model as ONCNN_MAC but with no filter row / walker read
+  // Same model as ONCNN_MAC but with no filter row / walker read.
+  // The broadcast weights travel with the command like the scalar of a *_SCALAR / SCALED_ADD command:
+  // no host-to-device transfer is charged for them.
   pimeval::perfEnergy mPerfEnergy = pimSim::get()->getPerfEnergyModel()->getPerfEnergyForFunc1(m_cmdType, objSrc, objDest);
   pimSim::get()->getStatsMgr()->recordCmd(getName(objSrc.getDataType(), objSrc.isVLayout()), mPerfEnergy);
-
-  // Broadcast part: the weights travel with the command, charged ONCE (not per PE) like a host-to-device transfer
-  const uint64_t payloadBytes = m_filter.size() * sizeof(int16_t);
-  pimeval::perfEnergy bcastPerfEnergy =
-      pimSim::get()->getPerfEnergyModel()->getPerfEnergyForBytesTransfer(PimCmdEnum::COPY_H2D, payloadBytes);
-  pimSim::get()->getStatsMgr()->recordCopyMainToDevice(payloadBytes * 8ULL, bcastPerfEnergy);
   return true;
 }
 

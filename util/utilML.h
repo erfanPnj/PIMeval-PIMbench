@@ -1253,11 +1253,11 @@ void conv2ONCNNIm2col(const std::vector<std::vector<std::vector<int>>> &inputMat
                       std::vector<std::vector<std::vector<int>>> &resultMatrix, int stride, int padding)
 {
   // FC layers: 1 window, keep the paper mapping.
-  // if (kernelAccessor.isFC)
-  // {
-  //   conv2ONCNN(inputMatrixIn, kernelDepth, kernelHeight, kernelWidth, kernelAccessor, resultMatrix, stride, padding);
-  //   return;
-  // }
+  if (kernelAccessor.isFC)
+  {
+    conv2ONCNN(inputMatrixIn, kernelDepth, kernelHeight, kernelWidth, kernelAccessor, resultMatrix, stride, padding);
+    return;
+  }
 
   std::vector<std::vector<std::vector<int>>> inputMatrix = inputMatrixIn; // local copy
   const int shift = oncnnRequantize(inputMatrix);
@@ -1578,7 +1578,7 @@ void gemvONCNN(uint64_t row, uint64_t col,
 
   // Run on ON-CNN PEs (uses windowColumn = 0 across 256 filterRows per pass)
   std::vector<std::vector<std::vector<int>>> result3D;
-  conv2ONCNNIm2col(ifm3D, (int)row, 1, 1, accessor, result3D, /*stride=*/1, /*padding=*/0);
+  conv2ONCNN(ifm3D, (int)row, 1, 1, accessor, result3D, /*stride=*/1, /*padding=*/0);
 
   // Unpack 3D output [row][1][1] -> 1D dst [row]
   dst.resize(row);
