@@ -10,6 +10,86 @@
 #include <cstdint>
 #include <cstdio>
 
+//! @brief  Perf energy model of the ON-CNN fused MAC (shared by ONCNN_MAC and ONCNN_MAC_BCAST).
+//!         numStreams = number of operand streams read from DRAM rows through the walkers:
+//!           2 for ONCNN_MAC (ifm + filter), 1 for ONCNN_MAC_BCAST (ifm only; the filter is a broadcast constant).
+pimeval::perfEnergy
+pimPerfEnergyFulcrum::oncnnMacPerfEnergy(const pimObjInfo &obj, unsigned numStreams) const
+{
+  const unsigned bitsPerElement = obj.getBitsPerElement(PimBitWidth::ACTUAL);
+  const unsigned maxElementsPerRegion = obj.getMaxElementsPerRegion();
+  double msRuntime = 0.0;
+  double mjEnergy = 0.0;
+  double msRead = 0.0;
+  double msWrite = 0.0;
+  double msALU = 0.0;
+  uint64_t totalOp = 0;
+
+  // ---- body below is the original ONCNN_MAC case, with "2" replaced by numStreams ----
+  constexpr uint64_t kLanes = 16; // M: multipliers per PE
+
+  const unsigned cSop = getOnCnnCsop((unsigned)kLanes);
+  const unsigned cyclesPerGroup = cSop + 1;
+
+  // 16 adjacent elements = one PE run
+  const uint64_t totalGroups = (obj.getNumElements() + kLanes - 1) / kLanes;
+  const uint64_t groupsPerRegionMax = std::max<uint64_t>(1, maxElementsPerRegion / kLanes);
+  const uint64_t numCoresAvail = obj.getNumCoreAvailable();
+
+  const uint64_t activeCores = std::max<uint64_t>(1, obj.getNumCoresUsed());
+  const uint64_t groupsPerCore = std::max<uint64_t>(1, (totalGroups + activeCores - 1) / activeCores);
+  const uint64_t passes = (groupsPerCore + groupsPerRegionMax - 1) / groupsPerRegionMax;
+
+  // k PEs of a core share its walkers and split the core's groups into waves
+  const uint64_t k = std::max<uint64_t>(1, m_oncnnPEsPerCore);
+  const double waves = std::ceil((double)groupsPerCore / (double)k);
+
+  const char *logEnv = std::getenv("ONCNN_LOG_DETAILS");
+  if (logEnv && std::atoi(logEnv) > 0)
+  {
+    std::printf("[ONCNN_MAC streams=%u] numCoresAvail: %llu | activeCores: %llu | totalGroups: %llu | groupsPerCore: %llu | k: %llu | passes: %llu | waves: %.1f | coresUsed: %llu\n",
+                numStreams,
+                (unsigned long long)numCoresAvail,
+                (unsigned long long)activeCores,
+                (unsigned long long)totalGroups,
+                (unsigned long long)groupsPerCore,
+                (unsigned long long)k,
+                (unsigned long long)passes,
+                waves,
+                (unsigned long long)obj.getNumCoresUsed());
+  }
+
+  // PE compute time (PE clock)
+  const double peMs = waves * cyclesPerGroup * m_oncnnClkMs;
+
+  // walker -> PE PISO port limit (port clock); only the streams that really come from walkers
+  const double bitsPerGroup = (double)numStreams * kLanes * bitsPerElement;
+  double portMs = 0.0;
+  if (m_oncnnPortBits > 0)
+  {
+    const double portTransfers = groupsPerCore * std::ceil(bitsPerGroup / m_oncnnPortBits);
+    portMs = portTransfers * m_oncnnPortClkMs;
+  }
+
+  msALU = portMs + peMs;
+
+  // acc lives in the PE between calls, so only the operand rows are activated
+  msRead = m_oncnnChargeRowAccess ? (double)numStreams * m_tR * passes : 0.0;
+  msWrite = 0.0;
+  msRuntime = msRead + msWrite + msALU;
+
+  // Energy: row activations + walker shifts + PE energy + background (charges all activeCores)
+  const double rowOpsPerPass = (double)numStreams; // operand rows only, no dest write
+  const double wordsPerGroup = std::ceil(bitsPerGroup / m_fulcrumAluBitWidth);
+  mjEnergy = activeCores * passes * rowOpsPerPass * m_eAP;
+  mjEnergy += totalGroups * wordsPerGroup * m_fulcrumShiftEnergy;
+  mjEnergy += totalGroups * m_oncnnGroupEnergyMj;
+  mjEnergy += m_pBChip * m_numChipsPerRank * m_numRanks * msRuntime;
+
+  totalOp = obj.getNumElements() * 2; // multiply + add per element
+  return pimeval::perfEnergy(msRuntime, mjEnergy, msRead, msWrite, msALU, totalOp);
+}
+
 //! @brief  Perf energy model of Fulcrum for func1
 pimeval::perfEnergy
 pimPerfEnergyFulcrum::getPerfEnergyForFunc1(PimCmdEnum cmdType, const pimObjInfo &obj, const pimObjInfo &objDest) const
@@ -136,6 +216,8 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc1(PimCmdEnum cmdType, const pimObjInfo
     mjEnergy = 999999999.9;
     printf("PIM-Warning: Perf energy model not available for PIM command %s\n", pimCmd::getName(cmdType, "").c_str());
     break;
+  case PimCmdEnum::ONCNN_MAC_BCAST:
+    return oncnnMacPerfEnergy(obj, 1); // streams: ifm only, filter is a broadcast constant
   case PimCmdEnum::ONCNN_ACC_WB:
   {
     // Once per (w,f) block: every active PE flushes its 64-bit accumulator into the acc object's rows.
@@ -194,81 +276,7 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
     break;
   }
   case PimCmdEnum::ONCNN_MAC:
-  {
-    // One call = one wave of 16-SOP runs across the active PE grid.
-    // Cycle count per PE run is derived from Paper Eq. 7 & Eq. 8:
-    //   Eq. 7 : C_SOP = dM + dA*ceil(log2 M) + 2*Pa + ceil(log2 M)  (47 for SS, 46 for SP)
-    //   Eq. 8 : one PE run = C_SOP + 1 cycles (+1 reset cycle R_C)
-    // Note:
-    //   - ONCNN_PORT_BITS defaults to 128 (Fulcrum walker->PE port limit); set 0 for ideal paper port.
-    //   - ONCNN_ROW_ACCESS defaults to 1 (true, charges DRAM row read/write per pass); set 0 for pure Eq. 10.
-    //   - Tile/column power gating (Paper Sec. IV-D) is not modeled; all activeCores are charged.
-    constexpr uint64_t kLanes = 16; // M: multipliers per PE
-
-    const unsigned cSop = getOnCnnCsop((unsigned)kLanes);
-    const unsigned cyclesPerGroup = cSop + 1;
-
-    // 16 adjacent elements = one PE run
-    const uint64_t totalGroups = (obj.getNumElements() + kLanes - 1) / kLanes;
-    const uint64_t groupsPerRegionMax = std::max<uint64_t>(1, maxElementsPerRegion / kLanes);
-    const uint64_t numCoresAvail = obj.getNumCoreAvailable();
-
-    // Only the cores that actually hold part of the operand objects are active (per-core power gating approximation).
-    // For a full-size object this equals numCoresAvail, so full passes cost exactly what they cost before.
-    const uint64_t activeCores = std::max<uint64_t>(1, obj.getNumCoresUsed());
-    const uint64_t groupsPerCore = std::max<uint64_t>(1, (totalGroups + activeCores - 1) / activeCores);
-    const uint64_t passes = (groupsPerCore + groupsPerRegionMax - 1) / groupsPerRegionMax;
-
-    // k PEs of a core share its walkers and split the core's groups into waves
-    const uint64_t k = std::max<uint64_t>(1, m_oncnnPEsPerCore);
-    const double waves = std::ceil((double)groupsPerCore / (double)k);
-
-    // logging
-    const char *logEnv = std::getenv("ONCNN_LOG_DETAILS");
-    if (logEnv && std::atoi(logEnv) > 0)
-    {
-      std::printf("[ONCNN_MAC] numCoresAvail: %llu | activeCores: %llu | totalGroups: %llu | groupsPerCore: %llu | k: %llu | passes: %llu | waves: %.1f | coresUsed: %llu\n",
-                  (unsigned long long)numCoresAvail,
-                  (unsigned long long)activeCores,
-                  (unsigned long long)totalGroups,
-                  (unsigned long long)groupsPerCore,
-                  (unsigned long long)k,
-                  (unsigned long long)passes,
-                  waves,
-                  (unsigned long long)obj.getNumCoresUsed());
-    }
-
-    // PE compute time (PE clock)
-    // Walkers act as PISO, so the 1-bit serial shifts occur inside the first cycles of cyclesPerGroup (0 extra cycles).
-    const double peMs = waves * cyclesPerGroup * m_oncnnClkMs;
-
-    // walker -> PE PISO port limit (port clock); covers both IFM and filter walkers
-    const double bitsPerGroup = 2.0 * kLanes * bitsPerElement;
-    double portMs = 0.0;
-    if (m_oncnnPortBits > 0)
-    {
-      const double portTransfers = groupsPerCore * std::ceil(bitsPerGroup / m_oncnnPortBits);
-      portMs = portTransfers * m_oncnnPortClkMs;
-    }
-
-    msALU = portMs + peMs;
-
-    // ONCNN_MAC: acc lives in the PE between calls, so only IFM + filter rows are activated
-    msRead = m_oncnnChargeRowAccess ? 2 * m_tR * passes : 0.0;
-    msWrite = 0.0;
-    msRuntime = msRead + msWrite + msALU;
-
-    // Energy: row activations + walker shifts + PE energy + background (charges all activeCores)
-    const double rowOpsPerPass = 2.0; // ifm + filter row, no dest write
-    const double wordsPerGroup = std::ceil(bitsPerGroup / m_fulcrumAluBitWidth);
-    mjEnergy = activeCores * passes * rowOpsPerPass * m_eAP;
-    mjEnergy += totalGroups * wordsPerGroup * m_fulcrumShiftEnergy;
-    mjEnergy += totalGroups * m_oncnnGroupEnergyMj;
-    mjEnergy += m_pBChip * m_numChipsPerRank * m_numRanks * msRuntime;
-
-    totalOp = obj.getNumElements() * 2; // multiply + add per element
-    break;
-  }
+    return oncnnMacPerfEnergy(obj, 2); // streams: ifm + filter
   case PimCmdEnum::SCALED_ADD:
   {
     /**

@@ -1005,6 +1005,12 @@ PimStatus pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest)
   return ok ? PIM_OK : PIM_ERROR;
 }
 
+PimStatus pimONCNNMacBcast(PimObjId src, const int16_t *filter, unsigned numLanes, PimObjId dest)
+{
+  bool ok = pimSim::get()->pimONCNNMacBcast(src, filter, numLanes, dest);
+  return ok ? PIM_OK : PIM_ERROR;
+}
+
 PimStatus pimONCNNAccWriteback(PimObjId acc)
 {
   bool ok = pimSim::get()->pimONCNNAccWriteback(acc);

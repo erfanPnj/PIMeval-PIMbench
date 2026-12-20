@@ -140,6 +140,7 @@ public:
   bool pimOFC(PimObjId src, PimObjId dest);
   bool pimOAReduce(PimObjId src, void *result);
   bool pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest);
+  bool pimONCNNMacBcast(PimObjId src, const int16_t *filter, unsigned numLanes, PimObjId dest);
   bool pimONCNNAccWriteback(PimObjId acc);
   bool pimONCNNLoadOperands(PimObjId ifmObj, PimObjId fltObj, const void *ifmUnique, const void *fltUnique, unsigned curF, unsigned curW);
 

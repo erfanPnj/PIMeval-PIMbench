@@ -86,6 +86,9 @@ public:
   virtual pimeval::perfEnergy getPerfEnergyForPrefixSum(PimCmdEnum cmdType, const pimObjInfo &obj) const override;
 
 protected:
+  // Shared model of ONCNN_MAC (numStreams = 2) and ONCNN_MAC_BCAST (numStreams = 1)
+  pimeval::perfEnergy oncnnMacPerfEnergy(const pimObjInfo &obj, unsigned numStreams) const;
+
   double m_fulcrumMulLatency = 0.00000609; // 6.09ns
   double m_fulcrumAddLatency = 0.00000120; // 1.20ns
   unsigned m_fulcrumAluBitWidth = 32;

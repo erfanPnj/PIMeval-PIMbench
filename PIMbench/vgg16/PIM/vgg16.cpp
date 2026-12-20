@@ -298,7 +298,7 @@ int main(int argc, char *argv[])
                 << " x " << kernelMatrix[0][0].size() << " x " << kernelMatrix[0][0][0].size() << std::endl;
     }
     resultMatrix1.clear();
-    conv2(inputMatrix, kernelMatrix, resultMatrix1, 1, 0); // 4D overload: padding was already added above
+    conv2Im2col(inputMatrix, kernelMatrix, resultMatrix1, 1, 0); // 4D overload: padding was already added above
     std::cout << "........ending " << spec.name << "........\n";
 
     // RELU

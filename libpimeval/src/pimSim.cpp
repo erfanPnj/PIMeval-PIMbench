@@ -1409,6 +1409,19 @@ bool pimSim::pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest)
   return m_device->executeCmd(std::move(cmd));
 }
 
+bool pimSim::pimONCNNMacBcast(PimObjId src, const int16_t *filter, unsigned numLanes, PimObjId dest)
+{
+  if (!isValidDevice())
+    return false;
+  if (filter == nullptr || numLanes == 0)
+  {
+    std::printf("PIM-Error: pimONCNNMacBcast needs a non-null filter and numLanes > 0\n");
+    return false;
+  }
+  std::unique_ptr<pimCmd> cmd = std::make_unique<pimCmdONCNNMacBcast>(PimCmdEnum::ONCNN_MAC_BCAST, src, filter, numLanes, dest);
+  return m_device->executeCmd(std::move(cmd));
+}
+
 bool pimSim::pimONCNNAccWriteback(PimObjId acc)
 {
   if (!isValidDevice())

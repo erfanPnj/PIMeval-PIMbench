@@ -1217,6 +1217,343 @@ void conv2(std::vector<std::vector<std::vector<int>>> &inputMatrix,
   conv2ONCNN(inputMatrix, kernelDepth, kernelHeight, kernelWidth, accessor, resultMatrix, stride, padding);
 }
 
+// =================================================================================================
+// ON-CNN convolution, im2col + broadcast-filter mapping (alternative to conv2ONCNN above).
+//  - ONE filter at a time; its 16 weights per run are a command constant (pimONCNNMacBcast): no filter PIM object,
+//    no host->device copy of the filter.
+//  - Each PE owns ONE IFM window (one column of the stacked im2col matrix). If there are more windows than PEs,
+//    windows are processed in blocks of gridPEs.
+//  - Matrix rows are stacked per channel: k = channel*Hf*Wf + kernelRow*Wf + kernelCol. A run = rows c..c+15 of
+//    every window and of the filter, so all 16 products of a PE come from one window and one filter.
+//  - FC layers keep the paper mapping (they have 1 window, this mapping would use 1 PE).
+// =================================================================================================
+
+// ifm: activePEs x 16 int16 values. acc: one int64 per PE (a group of 16 lanes), associated with ifm.
+// There is no filter object: objs.flt stays -1 (oncnnFreePairObjects skips it).
+inline bool oncnnAllocIfmAccObjects(uint64_t activePEs, OncnnPairObjects &objs)
+{
+  const uint64_t elements = activePEs * kOnCnnLanes;
+  objs.ifm = pimAlloc(PIM_ALLOC_AUTO, elements, PIM_INT16);
+  if (objs.ifm == -1)
+  {
+    return false;
+  }
+  objs.acc = pimAllocAssociatedGrouped(objs.ifm, PIM_INT64, kOnCnnLanes);
+  if (objs.acc == -1)
+  {
+    oncnnFreePairObjects(objs);
+    return false;
+  }
+  return true;
+}
+
+void conv2ONCNNIm2col(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
+                      int kernelDepth, int kernelHeight, int kernelWidth,
+                      const OncnnKernelAccessor &kernelAccessor,
+                      std::vector<std::vector<std::vector<int>>> &resultMatrix, int stride, int padding)
+{
+  // FC layers: 1 window, keep the paper mapping.
+  // if (kernelAccessor.isFC)
+  // {
+  //   conv2ONCNN(inputMatrixIn, kernelDepth, kernelHeight, kernelWidth, kernelAccessor, resultMatrix, stride, padding);
+  //   return;
+  // }
+
+  std::vector<std::vector<std::vector<int>>> inputMatrix = inputMatrixIn; // local copy
+  const int shift = oncnnRequantize(inputMatrix);
+  if (shift > 0 && std::getenv("ONCNN_VERBOSE"))
+    std::cout << "ON-CNN: activations right-shifted by " << shift << " to fit 16 bits" << std::endl;
+
+  PimDeviceProperties deviceProp;
+  if (pimGetDeviceProperties(&deviceProp) != PIM_OK)
+  {
+    std::cout << "Abort: pimGetDeviceProperties failed" << std::endl;
+    exit(1);
+  }
+  // 16-lane groups must not straddle a row region (16-bit elements)
+  if (deviceProp.numColPerSubarray % (kOnCnnLanes * 16) != 0)
+  {
+    std::cout << "Abort: numColPerSubarray must be a multiple of 256 for ON-CNN 16-lane groups" << std::endl;
+    exit(1);
+  }
+
+  const uint64_t maxHardwarePEs = (uint64_t)deviceProp.numPIMCores * oncnnPEsPerCore();
+  const uint64_t targetPEs = (uint64_t)oncnnEnvLong("ONCNN_TOTAL_PES", maxHardwarePEs);
+  const uint64_t numPEs = std::min(maxHardwarePEs, targetPEs);
+
+  const uint64_t pesPerRow = deviceProp.numColPerSubarray / (kOnCnnLanes * 16);
+  if (pesPerRow != (uint64_t)oncnnPEsPerCore())
+  {
+    std::cout << "ON-CNN WARNING: one core row holds " << pesPerRow << " PEs (num_col_per_subarray="
+              << deviceProp.numColPerSubarray << ") but the timing model assumes ONCNN_PES_PER_CORE="
+              << oncnnPEsPerCore() << ". Results stay correct, but data placement and the timing/energy model disagree."
+              << " Set num_col_per_subarray = " << (uint64_t)(kOnCnnLanes * 16) * oncnnPEsPerCore() << " to make them match." << std::endl;
+  }
+
+  const OncnnLayerPlan plan = oncnnMakeLayerPlan(inputMatrix, kernelDepth, kernelHeight, kernelWidth,
+                                                 stride, padding, numPEs);
+
+  resultMatrix.assign(plan.kernelDepth,
+                      std::vector<std::vector<int>>(plan.outputHeight, std::vector<int>(plan.outputWidth, 0)));
+  std::vector<std::vector<std::vector<int64_t>>> resultMatrix64(
+      plan.kernelDepth, std::vector<std::vector<int64_t>>(plan.outputHeight, std::vector<int64_t>(plan.outputWidth, 0)));
+
+  const int M = kOnCnnLanes;                  // multipliers per PE = 16
+  const int totalWindows = plan.totalWindows; // Hout * Wout = number of im2col columns
+  const int Cout = plan.kernelDepth;
+  const int Cin = plan.inputDepth;
+  const int windowLength = plan.windowLength; // Cin * Hf * Wf = number of im2col rows
+  const int pesInGrid = plan.gridPEs;         // PEs available: each one owns one window of a block
+  const int tapsPerChannel = plan.kernelHeight * plan.kernelWidth;
+
+  // Host-side copies of the PIM objects. The filter has NO host copy: only the 16-weight payload of a command.
+  const uint64_t vectorElements = (uint64_t)pesInGrid * kOnCnnLanes;
+  std::vector<int16_t> ifmHost(vectorElements, 0); // 16 int16 per PE = rows c..c+15 of this PE's window
+  std::vector<int64_t> accHost(pesInGrid, 0);
+  const std::vector<int64_t> accZeros(pesInGrid, 0);
+  std::vector<int16_t> filterChunk(M, 0); // the 16 broadcast weights of the current run
+
+  size_t overflowCount = 0;
+  int64_t worstOverflowValue = 0;
+
+  // ---------------------------------------------------------------------------------------------
+  // PREPARATION (im2col), with the existing decomposeMatrix, one channel at a time.
+  //   decomp[kernelRow * Wf + kernelCol][window]  (window = outputRow * outputWidth + outputCol)
+  // Channel c goes to k = c * tapsPerChannel + (kernelRow * Wf + kernelCol): channels stacked on top of each other.
+  // flatWindows is window-major (one contiguous row per PE) and int16. flatFilters uses the SAME k order.
+  // ---------------------------------------------------------------------------------------------
+  std::vector<std::vector<int16_t>> flatWindows(totalWindows, std::vector<int16_t>(windowLength, 0));
+  {
+    // decomposeMatrix needs a PRE-PADDED channel and the UNPADDED size as matrixRow/matrixColumn.
+    // The border stays 0 for all channels: only the interior is overwritten.
+    const int paddedHeight = plan.inputHeight + 2 * plan.padding;
+    const int paddedWidth = plan.inputWidth + 2 * plan.padding;
+    std::vector<std::vector<int>> paddedChannel(paddedHeight, std::vector<int>(paddedWidth, 0));
+    std::vector<std::vector<int>> decomp;
+
+    for (int channel = 0; channel < Cin; ++channel)
+    {
+      for (int r = 0; r < plan.inputHeight; ++r)
+        for (int col = 0; col < plan.inputWidth; ++col)
+          paddedChannel[r + plan.padding][col + plan.padding] = inputMatrix[channel][r][col];
+
+      decomp.clear(); // decomposeMatrix only resizes, so start from an empty matrix
+      decomposeMatrix(plan.inputHeight, plan.inputWidth, plan.kernelHeight, plan.kernelWidth,
+                      plan.stride, plan.padding, paddedChannel, decomp);
+
+      if ((int)decomp.size() != tapsPerChannel || (int)decomp[0].size() != totalWindows)
+      {
+        std::cout << "ON-CNN Abort: decomposeMatrix returned " << decomp.size() << " x "
+                  << (decomp.empty() ? 0 : decomp[0].size()) << " but expected "
+                  << tapsPerChannel << " x " << totalWindows << std::endl;
+        return;
+      }
+
+      for (int windowIndex = 0; windowIndex < totalWindows; ++windowIndex)
+        for (int tap = 0; tap < tapsPerChannel; ++tap)
+          flatWindows[windowIndex][channel * tapsPerChannel + tap] =
+              oncnnCheckAndCastToInt16(decomp[tap][windowIndex], "activation");
+    }
+  }
+
+  std::vector<std::vector<int16_t>> flatFilters(Cout, std::vector<int16_t>(windowLength, 0));
+  for (int filterIndex = 0; filterIndex < Cout; ++filterIndex)
+  {
+    for (int channel = 0; channel < Cin; ++channel)
+    {
+      for (int kernelRow = 0; kernelRow < plan.kernelHeight; ++kernelRow)
+      {
+        for (int kernelCol = 0; kernelCol < plan.kernelWidth; ++kernelCol)
+        {
+          const int position = channel * tapsPerChannel + kernelRow * plan.kernelWidth + kernelCol;
+          flatFilters[filterIndex][position] =
+              oncnnCheckAndCastToInt16(oncnnGetWeight(kernelAccessor, filterIndex, channel, kernelRow, kernelCol), "weight");
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Loop nest:
+  //   for window block (gridPEs windows, window w+pe on PE pe)
+  //     for filter f                       <- ONE filter for all PEs
+  //       for c in 0..windowLength step 16 <- rows c..c+15 of every window and of the filter
+  //         acc[pe] += SOP16(window[pe][c..c+15], filter[f][c..c+15])
+  // ---------------------------------------------------------------------------------------------
+  uint64_t layerUsefulIfmFiltH2D = 0;
+  uint64_t layerIdlePeIfmFiltH2D = 0;
+  uint64_t layerTailLaneIfmFiltH2D = 0;
+  uint64_t layerUsefulAccResetH2D = 0;
+  uint64_t layerIdlePeAccResetH2D = 0;
+  uint64_t layerUsefulAccReadD2H = 0;
+  uint64_t layerIdlePeAccReadD2H = 0;
+
+  for (int w = 0; w < totalWindows; w += pesInGrid)
+  {
+    const int activePEsInPass = std::min(pesInGrid, totalWindows - w);
+    const uint64_t activeElements = (uint64_t)activePEsInPass * M;
+
+    for (int f = 0; f < Cout; ++f)
+    {
+      OncnnPairObjects pairObjects; // only ifm and acc are allocated (flt stays -1)
+      if (!oncnnAllocIfmAccObjects((uint64_t)activePEsInPass, pairObjects))
+      {
+        std::cout << "ON-CNN Abort: could not allocate the PIM objects of this pass (w=" << w << ", f=" << f << ")" << std::endl;
+        return;
+      }
+
+      // Start of a (window block, filter) pair: every active PE begins with accumulator 0.
+      if (pimCopyHostToDevice((void *)accZeros.data(), pairObjects.acc, 0, activePEsInPass) != PIM_OK)
+      {
+        std::cout << "ON-CNN Abort: resetting the accumulators failed" << std::endl;
+        oncnnFreePairObjects(pairObjects);
+        return;
+      }
+      layerUsefulAccResetH2D += (uint64_t)activePEsInPass * sizeof(int64_t);
+
+      for (int c = 0; c < windowLength; c += M)
+      {
+        // Real rows in this chunk (the last chunk may have fewer than 16, the rest is zero in BOTH operands)
+        const int validLanes = std::min(M, windowLength - c);
+
+        // The 16 weights of this run: identical for every PE, sent once with the command (the "broadcast")
+        for (int lane = 0; lane < M; ++lane)
+          filterChunk[lane] = (lane < validLanes) ? flatFilters[f][c + lane] : 0;
+
+        // Rows c..c+15 of the window owned by each PE
+        for (int pe = 0; pe < activePEsInPass; ++pe)
+        {
+          const int16_t *windowRows = flatWindows[w + pe].data() + c;
+          int16_t *ifmDst = &ifmHost[(size_t)pe * M];
+          for (int lane = 0; lane < M; ++lane)
+            ifmDst[lane] = (lane < validLanes) ? windowRows[lane] : 0;
+        }
+
+        // Only the ifm is copied host->device (2 bytes per lane). The filter chunk costs no per-PE copy.
+        constexpr uint64_t kBytesPerLane = sizeof(int16_t);
+        layerUsefulIfmFiltH2D += (uint64_t)activePEsInPass * validLanes * kBytesPerLane;
+        layerTailLaneIfmFiltH2D += (uint64_t)activePEsInPass * (M - validLanes) * kBytesPerLane;
+
+        if (pimCopyHostToDevice((void *)ifmHost.data(), pairObjects.ifm, 0, activeElements) != PIM_OK ||
+            pimONCNNMacBcast(pairObjects.ifm, filterChunk.data(), M, pairObjects.acc) != PIM_OK)
+        {
+          std::cout << "ON-CNN Abort: copy or MAC failed (w=" << w << ", f=" << f << ", c=" << c << ")" << std::endl;
+          oncnnFreePairObjects(pairObjects);
+          return;
+        }
+      } // end of c loop: acc[pe] = full dot product of filter f and window w+pe
+
+      if (pimONCNNAccWriteback(pairObjects.acc) != PIM_OK)
+      {
+        std::cout << "ON-CNN Abort: accumulator write-back failed" << std::endl;
+        oncnnFreePairObjects(pairObjects);
+        return;
+      }
+
+      if (pimCopyDeviceToHost(pairObjects.acc, (void *)accHost.data(), 0, activePEsInPass) != PIM_OK)
+      {
+        std::cout << "ON-CNN Abort: reading the accumulators failed" << std::endl;
+        oncnnFreePairObjects(pairObjects);
+        return;
+      }
+      layerUsefulAccReadD2H += (uint64_t)activePEsInPass * sizeof(int64_t);
+
+      // PE pe finished window w+pe of filter f
+      for (int pe = 0; pe < activePEsInPass; ++pe)
+      {
+        const int windowIndex = w + pe;
+        resultMatrix64[f][windowIndex / plan.outputWidth][windowIndex % plan.outputWidth] = accHost[pe];
+      }
+
+      oncnnFreePairObjects(pairObjects);
+    } // end of f loop
+  } // end of window-block loop
+
+  oncnnGetTrafficLogger().recordLayer(
+      kernelAccessor.isFC, Cin, Cout, plan.outputHeight, plan.outputWidth,
+      layerUsefulIfmFiltH2D, layerIdlePeIfmFiltH2D, layerTailLaneIfmFiltH2D,
+      layerUsefulAccResetH2D, layerIdlePeAccResetH2D,
+      layerUsefulAccReadD2H, layerIdlePeAccReadD2H);
+
+  for (int filt = 0; filt < plan.kernelDepth; ++filt)
+  {
+    for (int r = 0; r < plan.outputHeight; ++r)
+    {
+      for (int c = 0; c < plan.outputWidth; ++c)
+      {
+        const int64_t value = resultMatrix64[filt][r][c];
+        if (value < INT32_MIN || value > INT32_MAX)
+        {
+          ++overflowCount;
+          worstOverflowValue = value;
+        }
+        resultMatrix[filt][r][c] = static_cast<int>(value);
+      }
+    }
+  }
+
+  if (overflowCount > 0)
+  {
+    std::cout << "ON-CNN: int32 accumulator overflow count=" << overflowCount
+              << " / " << (size_t)plan.kernelDepth * plan.totalWindows << " outputs (sample=" << worstOverflowValue << ")" << std::endl;
+    if (oncnnEnvLong("ONCNN_STRICT", 0) != 0)
+    {
+      std::cout << "ON-CNN Abort: accumulator overflowed int32 with ONCNN_STRICT=1" << std::endl;
+      std::exit(1);
+    }
+  }
+
+  if (std::getenv("ONCNN_PRINT_EQ10"))
+  {
+    // Expected MAC calls of THIS mapping (not Eq. 10 of the paper, the grid quantization differs):
+    //   calls = Cout * ceil(windows / PEs) * ceil(K / 16)
+    const uint64_t calls = (uint64_t)Cout * oncnnCeilDiv((uint64_t)totalWindows, (uint64_t)pesInGrid) *
+                           oncnnCeilDiv((uint64_t)windowLength, (uint64_t)M);
+    const uint64_t cyc = calls * (oncnnCsop() + 1); // oncnnCsop() excludes the reset cycle
+    const double clkNs = oncnnClkNs();
+    const char *variant = oncnnIsVariantSP() ? "SP" : "SS";
+    std::cout << "ON-CNN (im2col+bcast) expected: " << cyc << " cycles = " << cyc * clkNs * 1e-6
+              << " ms | calls=" << calls << " (variant=" << variant
+              << ", C_SOP=" << oncnnCsop() << ", PEs=" << pesInGrid << ")" << std::endl;
+  }
+}
+
+// Overload 1: 3D kernelMatrix [Cout][Hf][Wf] (same call shape as conv2, im2col + broadcast mapping)
+void conv2Im2col(std::vector<std::vector<std::vector<int>>> &inputMatrix,
+                 std::vector<std::vector<std::vector<int>>> &kernelMatrix,
+                 std::vector<std::vector<std::vector<int>>> &resultMatrix,
+                 int stride, int padding)
+{
+  OncnnKernelAccessor accessor;
+  accessor.kernel3D = &kernelMatrix;
+  accessor.kernel4D = nullptr;
+  accessor.is4D = false;
+
+  int kernelDepth = kernelMatrix.size();
+  int kernelHeight = kernelMatrix[0].size();
+  int kernelWidth = kernelMatrix[0][0].size();
+
+  conv2ONCNNIm2col(inputMatrix, kernelDepth, kernelHeight, kernelWidth, accessor, resultMatrix, stride, padding);
+}
+
+// Overload 2: True 4D filters [Cout][Cin][Hf][Wf] (same call shape as conv2, im2col + broadcast mapping)
+void conv2Im2col(std::vector<std::vector<std::vector<int>>> &inputMatrix,
+                 std::vector<std::vector<std::vector<std::vector<int>>>> &kernel4D,
+                 std::vector<std::vector<std::vector<int>>> &resultMatrix,
+                 int stride, int padding)
+{
+  OncnnKernelAccessor accessor;
+  accessor.kernel3D = nullptr;
+  accessor.kernel4D = &kernel4D;
+  accessor.is4D = true;
+
+  int kernelDepth = kernel4D.size();
+  int kernelHeight = kernel4D[0][0].size();
+  int kernelWidth = kernel4D[0][0][0].size();
+
+  conv2ONCNNIm2col(inputMatrix, kernelDepth, kernelHeight, kernelWidth, accessor, resultMatrix, stride, padding);
+}
+
 // Execute an FC (Dense) layer on the ON-CNN PE grid by treating GEMV(row, col)
 // as a 1x1 convolution with Cin = col, Cout = row, H = W = 1, and 1 active PE column.
 // Note: in PIMeval's gemv(row, col, srcVector, srcMatrix, dst),
@@ -1241,7 +1578,7 @@ void gemvONCNN(uint64_t row, uint64_t col,
 
   // Run on ON-CNN PEs (uses windowColumn = 0 across 256 filterRows per pass)
   std::vector<std::vector<std::vector<int>>> result3D;
-  conv2ONCNN(ifm3D, (int)row, 1, 1, accessor, result3D, /*stride=*/1, /*padding=*/0);
+  conv2ONCNNIm2col(ifm3D, (int)row, 1, 1, accessor, result3D, /*stride=*/1, /*padding=*/0);
 
   // Unpack 3D output [row][1][1] -> 1D dst [row]
   dst.resize(row);

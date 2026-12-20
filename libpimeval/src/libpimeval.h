@@ -316,6 +316,13 @@ PimStatus pimOAReduce(PimObjId src, void *result);
 // fused mac implementation
 PimStatus pimONCNNMac(PimObjId src1, PimObjId src2, PimObjId dest);
 
+// Same as pimONCNNMac, but the filter operand is a constant vector of `numLanes` int16 weights that is
+// broadcast to every PE (no filter PIM object, no per-PE host-to-device copy of the filter).
+//   dest[g] += sum_{m<numLanes} src[g*numLanes+m] * filter[m]
+// src must be PIM_INT16. dest must be allocated with pimAllocAssociatedGrouped(src, type, numLanes).
+// The weights are copied when the command is issued, so `filter` may be reused right after the call.
+PimStatus pimONCNNMacBcast(PimObjId src, const int16_t *filter, unsigned numLanes, PimObjId dest);
+
 // Write the PE accumulators of `acc` back to its DRAM rows. Call once per (window block, filter block),
 // after the last pimONCNNMac of the block. No functional effect; charges one row write per pass.
 PimStatus pimONCNNAccWriteback(PimObjId acc);

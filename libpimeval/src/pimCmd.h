@@ -97,6 +97,7 @@ enum class PimCmdEnum
 
   // fused implementation instead of separated ossm, oa tree and ofc units
   ONCNN_MAC,
+  ONCNN_MAC_BCAST, // same as ONCNN_MAC, filter is a broadcast constant vector
   ONCNN_ACC_WB,
   ONCNN_LOAD_OPERANDS,
 
@@ -647,6 +648,28 @@ public:
 private:
   PimObjId m_src1;
   PimObjId m_src2;
+  PimObjId m_dest;
+};
+
+//! @class  pimCmdONCNNMacBcast
+//! @brief  Pim CMD: ON-CNN fused MAC with a broadcast constant filter vector.
+//!         dest[g] += sum_{m<M} src[g*M+m] * filter[m], where M = group size of dest.
+//!         Identical to pimCmdONCNNMac except that the second operand is not a PIM object:
+//!         the M weights travel with the command and are broadcast to every PE.
+class pimCmdONCNNMacBcast : public pimCmd
+{
+public:
+  pimCmdONCNNMacBcast(PimCmdEnum cmdType, PimObjId src, const int16_t *filter, unsigned numLanes, PimObjId dest)
+      : pimCmd(cmdType), m_src(src), m_filter(filter, filter + numLanes), m_dest(dest) {}
+  virtual ~pimCmdONCNNMacBcast() {}
+  virtual bool execute() override;
+  virtual bool sanityCheck() const override;
+  virtual bool computeRegion(unsigned index) override;
+  virtual bool updateStats() const override;
+
+private:
+  PimObjId m_src;
+  std::vector<int16_t> m_filter; // copied at construction: the host buffer may change before the command runs
   PimObjId m_dest;
 };
 

@@ -105,6 +105,7 @@ pimCmd::getName(PimCmdEnum cmdType, const std::string &suffix)
       {PimCmdEnum::OFC, "ofc"},
       {PimCmdEnum::OA_REDUCE, "oa_reduce"},
       {PimCmdEnum::ONCNN_MAC, "oncnn_mac"},
+      {PimCmdEnum::ONCNN_MAC_BCAST, "oncnn_mac_bcast"},
       {PimCmdEnum::ONCNN_ACC_WB, "oncnn_acc_wb"},
       {PimCmdEnum::ONCNN_LOAD_OPERANDS, "oncnn_load_operands"}};
   auto it = cmdNames.find(cmdType);
@@ -1166,6 +1167,127 @@ bool pimCmdONCNNMac::updateStats() const
   const pimObjInfo &objDest = m_device->getResMgr()->getObjInfo(m_dest);
   pimeval::perfEnergy mPerfEnergy = pimSim::get()->getPerfEnergyModel()->getPerfEnergyForFunc2(m_cmdType, objSrc1, objSrc2, objDest);
   pimSim::get()->getStatsMgr()->recordCmd(getName(objSrc1.getDataType(), objSrc1.isVLayout()), mPerfEnergy);
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN MAC with broadcast filter - execute
+bool pimCmdONCNNMacBcast::execute()
+{
+  if (m_debugCmds)
+  {
+    std::printf("PIM-Cmd: %s (obj id %d * bcast filter[%zu] -> group-acc %d)\n", getName().c_str(), m_src, m_filter.size(), m_dest);
+  }
+  if (!sanityCheck())
+  {
+    return false;
+  }
+  if (pimSim::get()->getDeviceType() != PIM_FUNCTIONAL)
+  {
+    m_device->getResMgr()->getObjInfo(m_src).syncFromSimulatedMem();
+    m_device->getResMgr()->getObjInfo(m_dest).syncFromSimulatedMem(); // accumulator is also an input
+  }
+
+  const pimObjInfo &objSrc = m_device->getResMgr()->getObjInfo(m_src);
+  computeAllRegions(objSrc.getRegions().size());
+
+  if (pimSim::get()->getDeviceType() != PIM_FUNCTIONAL)
+  {
+    m_device->getResMgr()->getObjInfo(m_dest).syncToSimulatedMem();
+  }
+  updateStats();
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN MAC with broadcast filter - sanity check
+bool pimCmdONCNNMacBcast::sanityCheck() const
+{
+  pimResMgr *resMgr = m_device->getResMgr();
+  if (!isValidObjId(resMgr, m_src) || !isValidObjId(resMgr, m_dest))
+  {
+    return false;
+  }
+  const pimObjInfo &objSrc = resMgr->getObjInfo(m_src);
+  const pimObjInfo &objDest = resMgr->getObjInfo(m_dest);
+  if (!objDest.isGrouped() || objDest.getGroupAssocId() != objSrc.getAssocObjId())
+  {
+    std::printf("PIM-Error: PIM command %s dest must be allocated with pimAllocAssociatedGrouped from src\n", getName().c_str());
+    return false;
+  }
+  const uint64_t groupSize = objDest.getGroupSize();
+  if (m_filter.size() != groupSize)
+  {
+    std::printf("PIM-Error: PIM command %s filter has %zu weights, expected the group size (%lu)\n", getName().c_str(),
+                m_filter.size(), (unsigned long)groupSize);
+    return false;
+  }
+  if (objSrc.getNumElements() != objDest.getNumElements() * groupSize)
+  {
+    std::printf("PIM-Error: PIM command %s src has %lu elements, expected dest (%lu) x group size (%lu)\n", getName().c_str(),
+                (unsigned long)objSrc.getNumElements(), (unsigned long)objDest.getNumElements(), (unsigned long)groupSize);
+    return false;
+  }
+  if (objSrc.getDataType() != PIM_INT16)
+  {
+    std::printf("PIM-Error: PIM command %s requires a PIM_INT16 src\n", getName().c_str());
+    return false;
+  }
+  PimDataType td = objDest.getDataType();
+  if (!(pimUtils::isSigned(td) || pimUtils::isUnsigned(td)) || td == PIM_BOOL)
+  {
+    std::printf("PIM-Error: PIM command %s requires an integer dest\n", getName().c_str());
+    return false;
+  }
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN MAC with broadcast filter - compute region
+bool pimCmdONCNNMacBcast::computeRegion(unsigned index)
+{
+  const pimObjInfo &objSrc = m_device->getResMgr()->getObjInfo(m_src);
+  pimObjInfo &objDest = m_device->getResMgr()->getObjInfo(m_dest);
+
+  const PimDataType srcType = objSrc.getDataType();
+  const uint64_t groupSize = objDest.getGroupSize();
+
+  const pimRegion &region = objSrc.getRegions()[index];
+  const uint64_t begin = region.getElemIdxBegin();
+  const uint64_t n = region.getNumElemInRegion();
+  if (begin % groupSize != 0 || n % groupSize != 0)
+  {
+    std::printf("PIM-Error: PIM command %s region %u is not aligned to groups of %lu\n", getName().c_str(), index, (unsigned long)groupSize);
+    return false;
+  }
+
+  // Same arithmetic as pimCmdONCNNMac: wraps modulo 2^64, truncated by setElementBits to the dest width.
+  for (uint64_t g0 = 0; g0 < n; g0 += groupSize)
+  {
+    const uint64_t destIdx = (begin + g0) / groupSize;
+    uint64_t acc = objDest.getElementBits(destIdx);
+    for (uint64_t m = 0; m < groupSize; ++m)
+    {
+      const uint64_t a = (uint64_t)pimUtils::signExt(objSrc.getElementBits(begin + g0 + m), srcType);
+      const uint64_t b = (uint64_t)(int64_t)m_filter[m]; // sign-extended broadcast weight
+      acc += a * b;
+    }
+    objDest.setElementBits(destIdx, acc);
+  }
+  return true;
+}
+
+//! @brief  PIM CMD: ON-CNN MAC with broadcast filter - update stats
+bool pimCmdONCNNMacBcast::updateStats() const
+{
+  const pimObjInfo &objSrc = m_device->getResMgr()->getObjInfo(m_src);
+  const pimObjInfo &objDest = m_device->getResMgr()->getObjInfo(m_dest);
+  // Compute part: same model as ONCNN_MAC but with no filter row / walker read
+  pimeval::perfEnergy mPerfEnergy = pimSim::get()->getPerfEnergyModel()->getPerfEnergyForFunc1(m_cmdType, objSrc, objDest);
+  pimSim::get()->getStatsMgr()->recordCmd(getName(objSrc.getDataType(), objSrc.isVLayout()), mPerfEnergy);
+
+  // Broadcast part: the weights travel with the command, charged ONCE (not per PE) like a host-to-device transfer
+  const uint64_t payloadBytes = m_filter.size() * sizeof(int16_t);
+  pimeval::perfEnergy bcastPerfEnergy =
+      pimSim::get()->getPerfEnergyModel()->getPerfEnergyForBytesTransfer(PimCmdEnum::COPY_H2D, payloadBytes);
+  pimSim::get()->getStatsMgr()->recordCopyMainToDevice(payloadBytes * 8ULL, bcastPerfEnergy);
   return true;
 }
 
