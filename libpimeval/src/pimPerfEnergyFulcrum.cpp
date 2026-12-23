@@ -62,14 +62,8 @@ pimPerfEnergyFulcrum::oncnnMacPerfEnergy(const pimObjInfo &obj, unsigned numStre
   // PE compute time (PE clock)
   const double peMs = waves * cyclesPerGroup * m_oncnnClkMs;
 
-  // walker -> PE PISO port limit (port clock); only the streams that really come from walkers
   const double bitsPerGroup = (double)numStreams * kLanes * bitsPerElement;
   double portMs = 0.0;
-  if (m_oncnnPortBits > 0)
-  {
-    const double portTransfers = groupsPerCore * std::ceil(bitsPerGroup / m_oncnnPortBits);
-    portMs = portTransfers * m_oncnnPortClkMs;
-  }
 
   msALU = portMs + peMs;
 
