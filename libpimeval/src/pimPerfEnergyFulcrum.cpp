@@ -242,14 +242,8 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
     // Walkers act as PISO, so the 1-bit serial shifts occur inside the first cycles of cyclesPerGroup (0 extra cycles).
     const double peMs = waves * cyclesPerGroup * m_oncnnClkMs;
 
-    // walker -> PE PISO port limit (port clock); covers both IFM and filter walkers
     const double bitsPerGroup = 2.0 * kLanes * bitsPerElement;
-    double portMs = 0.0;
-    if (m_oncnnPortBits > 0)
-    {
-      const double portTransfers = groupsPerCore * std::ceil(bitsPerGroup / m_oncnnPortBits);
-      portMs = portTransfers * m_oncnnPortClkMs;
-    }
+    double portMs = 0.0; // it is considered zero because we are using walkers as PISO and paper states that PISOs do not add any delay
 
     msALU = portMs + peMs;
 
