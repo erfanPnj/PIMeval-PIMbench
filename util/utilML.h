@@ -1441,6 +1441,9 @@ void conv2ONCNNIm2col(const std::vector<std::vector<std::vector<int>>> &inputMat
           oncnnFreePairObjects(pairObjects);
           return;
         }
+
+        uint64_t bytesForFilterVectorBroadcast = 32;
+        layerUsefulIfmFiltH2D += bytesForFilterVectorBroadcast;
       } // end of c loop: acc[pe] = full dot product of filter f and window w+pe
 
       if (pimONCNNAccWriteback(pairObjects.acc) != PIM_OK)

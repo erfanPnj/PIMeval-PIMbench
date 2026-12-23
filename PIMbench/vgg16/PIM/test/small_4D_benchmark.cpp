@@ -143,7 +143,7 @@ int main(int argc, char *argv[])
                   << kernelMatrix[0][0][0].size() << std::endl;
     }
 
-    conv2(inputMatrix, kernelMatrix, resultMatrix, stride, 1);
+    conv2Im2col(inputMatrix, kernelMatrix, resultMatrix, stride, 1);
 
     if (params.moreDebugPrints == true)
     {
