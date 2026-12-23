@@ -294,13 +294,18 @@ pimPerfEnergyFulcrum::getPerfEnergyForFunc2(PimCmdEnum cmdType, const pimObjInfo
      *
      * As a result, only one read operation and one write operation is necessary for the entire pass.
      */
+    // scalar sent over the GDL into each active subarray's register
+    double msScalar = m_tGDL;
+    double mjScalar = m_eW * numCoresUsed; // upper bound: one transfer per subarray
     msRead = m_tR;
+    msRead += msScalar;
     msWrite = m_tW;
     msALU = (maxElementsPerRegion * numberOfALUOperationPerElement * (m_fulcrumAddLatency + m_fulcrumMulLatency) * (numPass - 1)) + (minElementPerRegion * numberOfALUOperationPerElement * (m_fulcrumAddLatency + m_fulcrumMulLatency));
     msRuntime = msRead + msWrite + msALU;
     mjEnergy = numCoresUsed * (numPass - 1) * ((m_eAP * 2) + ((maxElementsPerRegion - 1) * 2 * m_fulcrumShiftEnergy * 2) + (maxElementsPerRegion * (m_fulcrumAddEnergy + m_fulcrumMulEnergy) * numberOfALUOperationPerElement));
     mjEnergy += numCoresUsed * ((m_eAP * 2) + ((minElementPerRegion - 1) * 2 * m_fulcrumShiftEnergy * 2) + (minElementPerRegion * (m_fulcrumAddEnergy + m_fulcrumMulEnergy) * numberOfALUOperationPerElement));
     mjEnergy += m_pBChip * m_numChipsPerRank * m_numRanks * msRuntime;
+    mjEnergy += mjScalar;
     totalOp = obj.getNumElements() * 2;
     break;
   }
