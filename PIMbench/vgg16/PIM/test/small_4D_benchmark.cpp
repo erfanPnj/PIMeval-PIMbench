@@ -93,13 +93,24 @@ int main(int argc, char *argv[])
     std::vector<std::vector<std::vector<int>>> inputMatrix;
     std::vector<std::vector<std::vector<std::vector<int>>>> kernelMatrix;
 
-    // Dimensions of the input matrix: 3 x 4 x 4
-    int imageDepth = 3;
-    int imageHeight = 224;
-    int imageWidth = 224;
+    // // Dimensions of the input matrix: 3 x 4 x 4
+    // int imageDepth = 3;
+    // int imageHeight = 224;
+    // int imageWidth = 224;
 
-    // Dimensions of the 4D kernel matrix: 4 x 3 x 2 x 2
-    int kernelDepth = 64;
+    // // Dimensions of the 4D kernel matrix: 4 x 3 x 2 x 2
+    // int kernelDepth = 64;
+    // int kernelChannels = imageDepth;
+    // int kernelHeight = 3;
+    // int kernelWidth = 3;
+
+    // VGG-16 conv5-1 input dimensions: 512 x 14 x 14
+    int imageDepth = 512;
+    int imageHeight = 14;
+    int imageWidth = 14;
+
+    // VGG-16 conv5-1 4D kernel dimensions: 512 x 512 x 3 x 3
+    int kernelDepth = 512;
     int kernelChannels = imageDepth;
     int kernelHeight = 3;
     int kernelWidth = 3;

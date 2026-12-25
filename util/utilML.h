@@ -1739,6 +1739,268 @@ void conv2Im2col(std::vector<std::vector<std::vector<int>>> &inputMatrix,
   conv2ONCNNIm2col(inputMatrix, kernelDepth, kernelHeight, kernelWidth, accessor, resultMatrix, stride, padding);
 }
 
+// ---- aggregateConv, from the baseline utilML.h (BASELINE_CONV_INT32 setting) ----
+#define CONV_PIM_TYPE PIM_INT32
+typedef int32_t ConvHostType;
+
+// Sum the per-channel partial results with a pairwise reduction tree on PIM.
+// The PIM objects are CONV_PIM_TYPE, so the data is held in a working copy (data16) of the conv element type on the host.
+void aggregateConv(std::vector<int> &inputVector, std::vector<int> &outputVector, unsigned hopSize)
+{
+  // 16-bit working copy of the partial sums
+  std::vector<ConvHostType> data16(inputVector.size());
+  for (size_t k = 0; k < inputVector.size(); ++k)
+  {
+    data16[k] = static_cast<ConvHostType>(inputVector[k]);
+  }
+
+  uint64_t numChunks = data16.size() / hopSize;
+  uint64_t remChunk = numChunks;
+  while (remChunk > 1)
+  {
+    uint64_t reduceChunks = remChunk;
+    std::vector<ConvHostType> tempVector16(hopSize, 0);
+
+    // If remChunk is odd, save the last chunk and exclude from current level reduction
+    if (remChunk % 2)
+    {
+      std::copy(data16.end() - hopSize, data16.end(), tempVector16.begin());
+      reduceChunks = remChunk - 1;
+    }
+
+    uint64_t length = (reduceChunks / 2) * hopSize;
+
+    PimObjId srcObj = pimAlloc(PIM_ALLOC_AUTO, length, CONV_PIM_TYPE);
+    PimObjId dstObj = pimAllocAssociated(srcObj, CONV_PIM_TYPE);
+
+    if (srcObj == -1 || dstObj == -1)
+    {
+      std::cerr << "Function: " << __func__ << "Abort: pimAlloc failed\n";
+      return;
+    }
+
+    pimCopyHostToDevice((void *)data16.data(), srcObj);            // left halves
+    pimCopyHostToDevice((void *)(data16.data() + length), dstObj); // right halves
+
+    pimAdd(srcObj, dstObj, dstObj);
+    data16.resize(length);
+    pimCopyDeviceToHost(dstObj, data16.data());
+
+    pimFree(srcObj);
+    pimFree(dstObj);
+
+    // If we saved a leftover chunk, add it to the result
+    if (reduceChunks != remChunk)
+    {
+      PimObjId finalSrc = pimAlloc(PIM_ALLOC_AUTO, hopSize, CONV_PIM_TYPE);
+      PimObjId finalDst = pimAllocAssociated(finalSrc, CONV_PIM_TYPE);
+
+      if (finalSrc == -1 || finalDst == -1)
+      {
+        std::cerr << "Function: " << __func__ << "Abort: final PIM alloc failed\n";
+        return;
+      }
+
+      pimCopyHostToDevice(data16.data(), finalSrc);
+      pimCopyHostToDevice(tempVector16.data(), finalDst);
+      pimAdd(finalSrc, finalDst, finalDst);
+      pimCopyDeviceToHost(finalDst, data16.data());
+
+      pimFree(finalSrc);
+      pimFree(finalDst);
+    }
+    remChunk = reduceChunks / 2;
+  }
+
+  // widen back to int for the rest of the program
+  outputVector.assign(data16.begin(), data16.end());
+}
+
+// =================================================================================================
+// ON-CNN im2col, "baseline style" (partial results + aggregateConv).
+//  - im2col is done per input channel (separate matrices, one row per kernel position).
+//  - One MAC run = ONE kernel position x up to 16 channels, over ALL windows at once.
+//    Element w of the vector belongs to window w; the runtime spreads the windows over the PEs.
+//  - The 16 weights (same filter, same position, same 16 channels) are broadcast with the command.
+//  - No sum is kept in a PE between runs: every run produces its own partial vector (one value per window).
+//  - aggregateConv adds the partial vectors: Hf*Wf*ceil(Cin/16) of them per filter.
+// =================================================================================================
+
+// Bytes moved by aggregateConv (same tree walk, int32 elements), only for the traffic logger
+inline void oncnnCountAggregateBytes(uint64_t numChunks, uint64_t hopSize, uint64_t &h2d, uint64_t &d2h)
+{
+  const uint64_t chunkBytes = hopSize * sizeof(ConvHostType);
+  uint64_t rem = numChunks;
+  while (rem > 1)
+  {
+    const uint64_t reduce = rem - (rem % 2);
+    h2d += reduce * chunkBytes;
+    d2h += (reduce / 2) * chunkBytes;
+    if (rem % 2)
+    {
+      h2d += 2 * chunkBytes;
+      d2h += chunkBytes;
+    }
+    rem = reduce / 2;
+  }
+}
+
+void conv2ONCNNIm2colBaseline(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
+                              int kernelDepth, int kernelHeight, int kernelWidth,
+                              const OncnnKernelAccessor &kernelAccessor,
+                              std::vector<std::vector<std::vector<int>>> &resultMatrix, int stride, int padding)
+{
+  // FC layers have one window: keep the broadcast-input FC version
+  if (kernelAccessor.isFC)
+  {
+    conv2ONCNNFcBcast(inputMatrixIn, kernelDepth, kernelAccessor, resultMatrix);
+    return;
+  }
+
+  std::vector<std::vector<std::vector<int>>> inputMatrix = inputMatrixIn; // local copy
+  oncnnRequantize(inputMatrix);
+
+  PimDeviceProperties deviceProp;
+  if (pimGetDeviceProperties(&deviceProp) != PIM_OK)
+  {
+    std::cout << "Abort: pimGetDeviceProperties failed" << std::endl;
+    exit(1);
+  }
+  if (deviceProp.numColPerSubarray % (kOnCnnLanes * 16) != 0)
+  {
+    std::cout << "Abort: numColPerSubarray must be a multiple of 256 for ON-CNN 16-lane groups" << std::endl;
+    exit(1);
+  }
+
+  const int M = kOnCnnLanes;
+  const int Cin = (int)inputMatrix.size();
+  const int inputHeight = (int)inputMatrix[0].size();
+  const int inputWidth = (int)inputMatrix[0][0].size();
+  const int outputHeight = (inputHeight + 2 * padding - kernelHeight) / stride + 1;
+  const int outputWidth = (inputWidth + 2 * padding - kernelWidth) / stride + 1;
+  const int windows = outputHeight * outputWidth;      // = hopSize of aggregateConv
+  const int positions = kernelHeight * kernelWidth;    // rows of one channel's im2col matrix
+  const int channelGroups = (int)oncnnCeilDiv(Cin, M); // groups of up to 16 channels
+  const int numPartials = positions * channelGroups;   // partial vectors per filter
+
+  // ---- im2col: one matrix per channel, decomp[channel][position][window] (same calls as the baseline) ----
+  std::vector<std::vector<std::vector<int>>> decomp(Cin);
+  for (int ch = 0; ch < Cin; ++ch)
+  {
+    std::vector<std::vector<int>> paddedChannel(inputHeight + 2 * padding, std::vector<int>(inputWidth + 2 * padding, 0));
+    for (int r = 0; r < inputHeight; ++r)
+      for (int c = 0; c < inputWidth; ++c)
+        paddedChannel[r + padding][c + padding] = inputMatrix[ch][r][c];
+    decomposeMatrix(inputHeight + 2 * padding, inputWidth + 2 * padding, kernelHeight, kernelWidth, stride, 0, paddedChannel, decomp[ch]);
+  }
+
+  resultMatrix.assign(kernelDepth, std::vector<std::vector<int>>(outputHeight, std::vector<int>(outputWidth, 0)));
+
+  // ---- PIM objects: 16 lanes per window, one int64 result per window ----
+  const uint64_t elements = (uint64_t)windows * M;
+  OncnnPairObjects objs; // ifm + acc only, flt stays -1
+  if (!oncnnAllocIfmAccObjects((uint64_t)windows, objs))
+  {
+    std::cout << "ON-CNN Abort: could not allocate PIM objects" << std::endl;
+    return;
+  }
+
+  std::vector<int16_t> ifmHost(elements, 0);
+
+  std::vector<int64_t> accZero(windows, 0); // used to clear acc before every run
+  std::vector<int64_t> accHost(windows, 0);
+  std::vector<int16_t> filterChunk(M, 0);
+  std::vector<int> partials((size_t)numPartials * windows, 0);
+
+  uint64_t usefulH2D = 0, tailH2D = 0, aggH2D = 0, readD2H = 0, aggD2H = 0;
+
+  for (int f = 0; f < kernelDepth; ++f)
+  {
+    for (int pos = 0; pos < positions; ++pos)
+    {
+      for (int g = 0; g < channelGroups; ++g)
+      {
+        const int firstChannel = g * M;
+        const int validLanes = std::min(M, Cin - firstChannel);
+
+        // broadcast operand: weights of this filter at this position for these channels
+        for (int lane = 0; lane < M; ++lane)
+          filterChunk[lane] = (lane < validLanes)
+                                  ? oncnnCheckAndCastToInt16(oncnnGetWeight(kernelAccessor, f, firstChannel + lane,
+                                                                            pos / kernelWidth, pos % kernelWidth),
+                                                             "weight")
+                                  : 0;
+
+        // distributed operand: row `pos` of the channel matrices, element w goes to slot w
+        for (int w = 0; w < windows; ++w)
+          for (int lane = 0; lane < M; ++lane)
+            ifmHost[(size_t)w * M + lane] =
+                (lane < validLanes) ? oncnnCheckAndCastToInt16(decomp[firstChannel + lane][pos][w], "activation") : 0;
+
+        // pimONCNNMacBcast does acc += ..., so clear acc (inside PIM) to get a pure partial result
+        if (pimCopyHostToDevice((void *)ifmHost.data(), objs.ifm) != PIM_OK ||
+            pimCopyHostToDevice((void *)accZero.data(), objs.acc) != PIM_OK ||
+            pimONCNNMacBcast(objs.ifm, filterChunk.data(), M, objs.acc) != PIM_OK ||
+            pimONCNNAccWriteback(objs.acc) != PIM_OK ||
+            pimCopyDeviceToHost(objs.acc, (void *)accHost.data()) != PIM_OK)
+        {
+          std::cout << "ON-CNN Abort: run failed (f=" << f << ", pos=" << pos << ", group=" << g << ")" << std::endl;
+          oncnnFreePairObjects(objs);
+          return;
+        }
+
+        usefulH2D += (uint64_t)windows * validLanes * sizeof(int16_t) + M * sizeof(int16_t); // ifm + broadcast payload
+        tailH2D += (uint64_t)windows * (M - validLanes) * sizeof(int16_t);
+        readD2H += (uint64_t)windows * sizeof(int64_t);
+        aggH2D += (uint64_t)windows * sizeof(int64_t); // acc reset from host
+
+        // Narrowing to int32 wraps modulo 2^32; the final sum is still exact if it fits in int32
+        int *partial = &partials[(size_t)(pos * channelGroups + g) * windows];
+        for (int w = 0; w < windows; ++w)
+          partial[w] = static_cast<int>(accHost[w]);
+      }
+    }
+
+    std::vector<int> summed;
+    aggregateConv(partials, summed, windows);
+    oncnnCountAggregateBytes(numPartials, windows, aggH2D, aggD2H);
+
+    for (int w = 0; w < windows; ++w)
+      resultMatrix[f][w / outputWidth][w % outputWidth] = summed[w];
+  }
+
+  oncnnFreePairObjects(objs);
+
+  // In the log line, "acc reset" H2D = aggregateConv H2D, and acc read D2H = partials + aggregateConv D2H
+  oncnnGetTrafficLogger().recordLayer(false, Cin, kernelDepth, outputHeight, outputWidth,
+                                      usefulH2D, 0, tailH2D, aggH2D, 0, readD2H + aggD2H, 0);
+}
+
+// Overload 1: 3D kernel [Cout][Hf][Wf]
+void conv2Im2colBaseline(std::vector<std::vector<std::vector<int>>> &inputMatrix,
+                         std::vector<std::vector<std::vector<int>>> &kernelMatrix,
+                         std::vector<std::vector<std::vector<int>>> &resultMatrix,
+                         int stride, int padding)
+{
+  OncnnKernelAccessor accessor;
+  accessor.kernel3D = &kernelMatrix;
+  conv2ONCNNIm2colBaseline(inputMatrix, (int)kernelMatrix.size(), (int)kernelMatrix[0].size(),
+                           (int)kernelMatrix[0][0].size(), accessor, resultMatrix, stride, padding);
+}
+
+// Overload 2: 4D kernel [Cout][Cin][Hf][Wf]
+void conv2Im2colBaseline(std::vector<std::vector<std::vector<int>>> &inputMatrix,
+                         std::vector<std::vector<std::vector<std::vector<int>>>> &kernel4D,
+                         std::vector<std::vector<std::vector<int>>> &resultMatrix,
+                         int stride, int padding)
+{
+  OncnnKernelAccessor accessor;
+  accessor.kernel4D = &kernel4D;
+  accessor.is4D = true;
+  conv2ONCNNIm2colBaseline(inputMatrix, (int)kernel4D.size(), (int)kernel4D[0][0].size(),
+                           (int)kernel4D[0][0][0].size(), accessor, resultMatrix, stride, padding);
+}
+
 // Execute an FC (Dense) layer on the ON-CNN PE grid by treating GEMV(row, col)
 // as a 1x1 convolution with Cin = col, Cout = row, H = W = 1, and 1 active PE column.
 // Note: in PIMeval's gemv(row, col, srcVector, srcMatrix, dst),
