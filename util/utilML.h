@@ -1247,15 +1247,197 @@ inline bool oncnnAllocIfmAccObjects(uint64_t activePEs, OncnnPairObjects &objs)
   return true;
 }
 
+// ON-CNN fully-connected layer, broadcast-INPUT mapping (FC counterpart of conv2ONCNNIm2col).
+//  - Each PE owns ONE OUTPUT NEURON (one weight row); the 16 input values of the run are a command constant.
+//  - Neurons are processed in blocks of numPEs. Calls = ceil(neurons / PEs) * ceil(inputs / 16).
+//  - Same conventions as the FC path of conv2ONCNN: input is [Cin = inputs][1][1], weights in kernelAccessor.dense2D.
+void conv2ONCNNFcBcast(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
+                       int numNeurons, const OncnnKernelAccessor &kernelAccessor,
+                       std::vector<std::vector<std::vector<int>>> &resultMatrix)
+{
+  std::vector<std::vector<std::vector<int>>> inputMatrix = inputMatrixIn; // local copy
+  const int shift = oncnnRequantize(inputMatrix);
+  if (shift > 0 && std::getenv("ONCNN_VERBOSE"))
+    std::cout << "ON-CNN: activations right-shifted by " << shift << " to fit 16 bits" << std::endl;
+
+  if (kernelAccessor.dense2D != nullptr)
+  {
+    const int wShift = oncnnRequantize2D(*kernelAccessor.dense2D);
+    if (wShift > 0 && std::getenv("ONCNN_VERBOSE"))
+      std::cout << "ON-CNN: FC weights right-shifted by " << wShift << " to fit 16 bits" << std::endl;
+  }
+
+  PimDeviceProperties deviceProp;
+  if (pimGetDeviceProperties(&deviceProp) != PIM_OK)
+  {
+    std::cout << "Abort: pimGetDeviceProperties failed" << std::endl;
+    exit(1);
+  }
+  if (deviceProp.numColPerSubarray % (kOnCnnLanes * 16) != 0)
+  {
+    std::cout << "Abort: numColPerSubarray must be a multiple of 256 for ON-CNN 16-lane groups" << std::endl;
+    exit(1);
+  }
+
+  const uint64_t maxHardwarePEs = (uint64_t)deviceProp.numPIMCores * oncnnPEsPerCore();
+  const uint64_t targetPEs = (uint64_t)oncnnEnvLong("ONCNN_TOTAL_PES", maxHardwarePEs);
+  const uint64_t numPEs = std::min(maxHardwarePEs, targetPEs);
+
+  const uint64_t pesPerRow = deviceProp.numColPerSubarray / (kOnCnnLanes * 16);
+  if (pesPerRow != (uint64_t)oncnnPEsPerCore())
+  {
+    std::cout << "ON-CNN WARNING: one core row holds " << pesPerRow << " PEs (num_col_per_subarray="
+              << deviceProp.numColPerSubarray << ") but the timing model assumes ONCNN_PES_PER_CORE="
+              << oncnnPEsPerCore() << ". Results stay correct, but data placement and the timing/energy model disagree."
+              << " Set num_col_per_subarray = " << (uint64_t)(kOnCnnLanes * 16) * oncnnPEsPerCore() << " to make them match." << std::endl;
+  }
+
+  const int M = kOnCnnLanes;
+  const int numInputs = (int)inputMatrix.size(); // K
+  const int N = numNeurons;                      // number of output neurons
+  const int pesInGrid = (int)numPEs;
+
+  resultMatrix.assign(N, std::vector<std::vector<int>>(1, std::vector<int>(1, 0)));
+  std::vector<int64_t> result64(N, 0);
+
+  std::vector<int16_t> inputFlat(numInputs, 0);
+  for (int k = 0; k < numInputs; ++k)
+    inputFlat[k] = oncnnCheckAndCastToInt16(inputMatrix[k][0][0], "activation");
+
+  // Per-PE operand = WEIGHT row chunk. The input chunk is the broadcast.
+  std::vector<int16_t> weightHost((size_t)pesInGrid * M, 0);
+  std::vector<int64_t> accHost(pesInGrid, 0);
+  const std::vector<int64_t> accZeros(pesInGrid, 0);
+  std::vector<int16_t> inputChunk(M, 0);
+
+  uint64_t layerUsefulIfmFiltH2D = 0;
+  uint64_t layerIdlePeIfmFiltH2D = 0;
+  uint64_t layerTailLaneIfmFiltH2D = 0;
+  uint64_t layerUsefulAccResetH2D = 0;
+  uint64_t layerIdlePeAccResetH2D = 0;
+  uint64_t layerUsefulAccReadD2H = 0;
+  uint64_t layerIdlePeAccReadD2H = 0;
+
+  for (int n = 0; n < N; n += pesInGrid)
+  {
+    const int activePEsInPass = std::min(pesInGrid, N - n);
+    const uint64_t activeElements = (uint64_t)activePEsInPass * M;
+
+    OncnnPairObjects pairObjects; // objs.ifm holds the weights here; flt stays -1
+    if (!oncnnAllocIfmAccObjects((uint64_t)activePEsInPass, pairObjects))
+    {
+      std::cout << "ON-CNN Abort: could not allocate the PIM objects of this pass (n=" << n << ")" << std::endl;
+      return;
+    }
+
+    if (pimCopyHostToDevice((void *)accZeros.data(), pairObjects.acc, 0, activePEsInPass) != PIM_OK)
+    {
+      std::cout << "ON-CNN Abort: resetting the accumulators failed" << std::endl;
+      oncnnFreePairObjects(pairObjects);
+      return;
+    }
+    layerUsefulAccResetH2D += (uint64_t)activePEsInPass * sizeof(int64_t);
+
+    for (int c = 0; c < numInputs; c += M)
+    {
+      const int validLanes = std::min(M, numInputs - c); // tail lanes are zero in BOTH operands
+
+      for (int lane = 0; lane < M; ++lane)
+        inputChunk[lane] = (lane < validLanes) ? inputFlat[c + lane] : 0;
+
+      for (int pe = 0; pe < activePEsInPass; ++pe)
+      {
+        int16_t *dst = &weightHost[(size_t)pe * M];
+        for (int lane = 0; lane < M; ++lane)
+          dst[lane] = (lane < validLanes)
+                          ? oncnnCheckAndCastToInt16(oncnnGetWeight(kernelAccessor, n + pe, c + lane, 0, 0), "weight")
+                          : 0;
+      }
+
+      constexpr uint64_t kBytesPerLane = sizeof(int16_t);
+      layerUsefulIfmFiltH2D += (uint64_t)activePEsInPass * validLanes * kBytesPerLane;
+      layerTailLaneIfmFiltH2D += (uint64_t)activePEsInPass * (M - validLanes) * kBytesPerLane;
+
+      if (pimCopyHostToDevice((void *)weightHost.data(), pairObjects.ifm, 0, activeElements) != PIM_OK ||
+          pimONCNNMacBcast(pairObjects.ifm, inputChunk.data(), M, pairObjects.acc) != PIM_OK)
+      {
+        std::cout << "ON-CNN Abort: copy or MAC failed (n=" << n << ", c=" << c << ")" << std::endl;
+        oncnnFreePairObjects(pairObjects);
+        return;
+      }
+
+      // broadcast payload (16 x int16 = 32 B), charged by the simulator as H2D
+      layerUsefulIfmFiltH2D += M * sizeof(int16_t);
+    }
+
+    if (pimONCNNAccWriteback(pairObjects.acc) != PIM_OK ||
+        pimCopyDeviceToHost(pairObjects.acc, (void *)accHost.data(), 0, activePEsInPass) != PIM_OK)
+    {
+      std::cout << "ON-CNN Abort: accumulator write-back / read failed" << std::endl;
+      oncnnFreePairObjects(pairObjects);
+      return;
+    }
+    layerUsefulAccReadD2H += (uint64_t)activePEsInPass * sizeof(int64_t);
+
+    for (int pe = 0; pe < activePEsInPass; ++pe)
+      result64[n + pe] = accHost[pe];
+
+    oncnnFreePairObjects(pairObjects);
+  }
+
+  oncnnGetTrafficLogger().recordLayer(
+      /*isFC=*/true, numInputs, N, 1, 1,
+      layerUsefulIfmFiltH2D, layerIdlePeIfmFiltH2D, layerTailLaneIfmFiltH2D,
+      layerUsefulAccResetH2D, layerIdlePeAccResetH2D,
+      layerUsefulAccReadD2H, layerIdlePeAccReadD2H);
+
+  std::vector<std::vector<std::vector<int64_t>>> result64_3D(
+      N, std::vector<std::vector<int64_t>>(1, std::vector<int64_t>(1, 0)));
+  for (int i = 0; i < N; ++i)
+    result64_3D[i][0][0] = result64[i];
+  oncnnRequantize64To32(result64_3D);
+
+  size_t overflowCount = 0;
+  int64_t worstOverflowValue = 0;
+  for (int i = 0; i < N; ++i)
+  {
+    const int64_t value = result64_3D[i][0][0];
+    if (value < INT32_MIN || value > INT32_MAX)
+    {
+      ++overflowCount;
+      worstOverflowValue = value;
+    }
+    resultMatrix[i][0][0] = static_cast<int>(value);
+  }
+  if (overflowCount > 0)
+  {
+    std::cout << "ON-CNN: int32 accumulator overflow count=" << overflowCount
+              << " / " << N << " outputs (sample=" << worstOverflowValue << ")" << std::endl;
+    if (oncnnEnvLong("ONCNN_STRICT", 0) != 0)
+    {
+      std::cout << "ON-CNN Abort: accumulator overflowed int32 with ONCNN_STRICT=1" << std::endl;
+      std::exit(1);
+    }
+  }
+
+  if (std::getenv("ONCNN_PRINT_EQ10"))
+  {
+    const uint64_t calls = oncnnCeilDiv((uint64_t)N, (uint64_t)pesInGrid) * oncnnCeilDiv((uint64_t)numInputs, (uint64_t)M);
+    const uint64_t cyc = calls * (oncnnCsop() + 1);
+    std::cout << "ON-CNN (FC, bcast input) expected: " << cyc << " cycles = " << cyc * oncnnClkNs() * 1e-6
+              << " ms | calls=" << calls << " (C_SOP=" << oncnnCsop() << ", PEs=" << pesInGrid << ")" << std::endl;
+  }
+}
+
 void conv2ONCNNIm2col(const std::vector<std::vector<std::vector<int>>> &inputMatrixIn,
                       int kernelDepth, int kernelHeight, int kernelWidth,
                       const OncnnKernelAccessor &kernelAccessor,
                       std::vector<std::vector<std::vector<int>>> &resultMatrix, int stride, int padding)
 {
-  // FC layers: 1 window, keep the paper mapping.
+  // FC layers: 1 window. Parallelize over output neurons (one neuron per PE) and broadcast the input chunk.
   if (kernelAccessor.isFC)
   {
-    conv2ONCNN(inputMatrixIn, kernelDepth, kernelHeight, kernelWidth, kernelAccessor, resultMatrix, stride, padding);
+    conv2ONCNNFcBcast(inputMatrixIn, kernelDepth, kernelAccessor, resultMatrix);
     return;
   }
 
@@ -1589,6 +1771,28 @@ void gemvONCNN(uint64_t row, uint64_t col,
   {
     dst[r] = result3D[r][0][0];
   }
+}
+
+void gemvONCNNBcast(uint64_t row, uint64_t col,
+                    const std::vector<int> &srcVector,
+                    std::vector<std::vector<int>> &srcMatrix,
+                    std::vector<int> &dst)
+{
+  std::vector<std::vector<std::vector<int>>> ifm3D(
+      col, std::vector<std::vector<int>>(1, std::vector<int>(1, 0)));
+  for (uint64_t c = 0; c < col && c < srcVector.size(); ++c)
+    ifm3D[c][0][0] = srcVector[c];
+
+  OncnnKernelAccessor accessor;
+  accessor.dense2D = &srcMatrix;
+  accessor.isFC = true;
+
+  std::vector<std::vector<std::vector<int>>> result3D;
+  conv2ONCNNFcBcast(ifm3D, (int)row, accessor, result3D);
+
+  dst.resize(row);
+  for (uint64_t r = 0; r < row; ++r)
+    dst[r] = result3D[r][0][0];
 }
 
 // This should work for bitSIMD or any PIM that requires vertical data layout.

@@ -349,7 +349,7 @@ int main(int argc, char *argv[])
     std::cout << "Weight matrix dimensions: ";
     printMatrixDimensions(denseWeight);
   }
-  gemvONCNN(4096, 25088, flattenedMat, denseWeight, denseOutput1);
+  gemvONCNNBcast(4096, 25088, flattenedMat, denseWeight, denseOutput1);
   std::cout << "........ending dense1........\n";
 
   // RELU
@@ -384,7 +384,7 @@ int main(int argc, char *argv[])
     std::cout << "Weight matrix dimensions: ";
     printMatrixDimensions(denseWeight);
   }
-  gemvONCNN(4096, 4096, denseOutput1, denseWeight, denseOutput2);
+  gemvONCNNBcast(4096, 4096, denseOutput1, denseWeight, denseOutput2);
   std::cout << "........ending dense2........\n";
 
   // RELU
@@ -419,7 +419,7 @@ int main(int argc, char *argv[])
     std::cout << "Weight matrix dimensions: ";
     printMatrixDimensions(denseWeight);
   }
-  gemvONCNN(1000, 4096, denseOutput2, denseWeight, denseOutput3);
+  gemvONCNNBcast(1000, 4096, denseOutput2, denseWeight, denseOutput3);
   std::cout << "........ending dense3........\n";
 
   // perform softmax in host
