@@ -22,7 +22,7 @@ ifeq ($(COMPILE_WITH_JPEG), 1)
 endif
 
 # Executables built in this folder (the test executables are built in test/)
-EXECS := vgg16.out baseline_vgg16.out
+EXECS := vgg16.out baseline_vgg16.out vgg16_im2col_baseline.out vgg16_im2col_stacked.out
 
 # Options that must be forwarded to the Makefile inside test/
 TEST_MAKE_ARGS = USE_OPENMP=$(USE_OPENMP) COMPILE_WITH_JPEG=$(COMPILE_WITH_JPEG)
@@ -47,6 +47,14 @@ vgg16.out: vgg16.cpp $(DEPS)
 
 # Rule for baseline vgg16
 baseline_vgg16.out: baseline_vgg16.cpp $(DEPS)
+	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
+
+# Rule for vgg16_im2col_baseline
+vgg16_im2col_baseline.out: vgg16_im2col_baseline.cpp $(DEPS)
+	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
+
+# Rule for vgg16_im2col_stacked
+vgg16_im2col_stacked.out: vgg16_im2col_stacked.cpp $(DEPS)
 	$(CXX) $< $(CXXFLAGS) $(LDFLAGS) -o $@
 
 clean:
