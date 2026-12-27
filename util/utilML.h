@@ -1896,12 +1896,16 @@ void conv2ONCNNIm2colBaseline(const std::vector<std::vector<std::vector<int>>> &
 
   resultMatrix.assign(kernelDepth, std::vector<std::vector<int>>(outputHeight, std::vector<int>(outputWidth, 0)));
 
-  // ---- PIM objects: 16 lanes per window, one int64 result per window ----
-  const uint64_t elements = (uint64_t)windows * M;
-  OncnnPairObjects objs; // ifm + acc only, flt stays -1
-  if (!oncnnAllocIfmAccObjects((uint64_t)windows, objs))
+  // ---- PIM objects: one block = at most one window per PE, so every MAC call is a single wave ----
+  const uint64_t elements = (uint64_t)windows * M; // size of the host buffer (all windows)
+  const int blockSize = (int)std::min<uint64_t>(windows, (uint64_t)deviceProp.numPIMCores * oncnnPEsPerCore());
+  const int tailSize = windows % blockSize; // windows left for the last block
+  OncnnPairObjects fullObjs, tailObjs;      // ifm + acc only, flt stays -1
+  if (!oncnnAllocIfmAccObjects((uint64_t)blockSize, fullObjs) ||
+      (tailSize > 0 && !oncnnAllocIfmAccObjects((uint64_t)tailSize, tailObjs)))
   {
     std::cout << "ON-CNN Abort: could not allocate PIM objects" << std::endl;
+    oncnnFreePairObjects(fullObjs);
     return;
   }
 
@@ -1937,22 +1941,29 @@ void conv2ONCNNIm2colBaseline(const std::vector<std::vector<std::vector<int>>> &
             ifmHost[(size_t)w * M + lane] =
                 (lane < validLanes) ? oncnnCheckAndCastToInt16(decomp[firstChannel + lane][pos][w], "activation") : 0;
 
-        // pimONCNNMacBcast does acc += ..., so clear acc (inside PIM) to get a pure partial result
-        if (pimCopyHostToDevice((void *)ifmHost.data(), objs.ifm) != PIM_OK ||
-            pimCopyHostToDevice((void *)accZero.data(), objs.acc) != PIM_OK ||
-            pimONCNNMacBcast(objs.ifm, filterChunk.data(), M, objs.acc) != PIM_OK ||
-            pimONCNNAccWriteback(objs.acc) != PIM_OK ||
-            pimCopyDeviceToHost(objs.acc, (void *)accHost.data()) != PIM_OK)
+        for (int w0 = 0; w0 < windows; w0 += blockSize)
         {
-          std::cout << "ON-CNN Abort: run failed (f=" << f << ", pos=" << pos << ", group=" << g << ")" << std::endl;
-          oncnnFreePairObjects(objs);
-          return;
-        }
+          const int blockW = std::min(blockSize, windows - w0);
+          OncnnPairObjects &objs = (blockW == blockSize) ? fullObjs : tailObjs;
 
-        usefulH2D += (uint64_t)windows * validLanes * sizeof(int16_t) + M * sizeof(int16_t); // ifm + broadcast payload
-        tailH2D += (uint64_t)windows * (M - validLanes) * sizeof(int16_t);
-        readD2H += (uint64_t)windows * sizeof(int64_t);
-        aggH2D += (uint64_t)windows * sizeof(int64_t); // acc reset from host
+          // pimONCNNMacBcast does acc += ..., so clear acc first to get a pure partial result
+          if (pimCopyHostToDevice((void *)(ifmHost.data() + (size_t)w0 * M), objs.ifm) != PIM_OK ||
+              pimCopyHostToDevice((void *)accZero.data(), objs.acc) != PIM_OK ||
+              pimONCNNMacBcast(objs.ifm, filterChunk.data(), M, objs.acc) != PIM_OK ||
+              pimONCNNAccWriteback(objs.acc) != PIM_OK ||
+              pimCopyDeviceToHost(objs.acc, (void *)(accHost.data() + w0)) != PIM_OK)
+          {
+            std::cout << "ON-CNN Abort: run failed (f=" << f << ", pos=" << pos << ", group=" << g << ")" << std::endl;
+            oncnnFreePairObjects(fullObjs);
+            oncnnFreePairObjects(tailObjs);
+            return;
+          }
+
+          usefulH2D += (uint64_t)blockW * validLanes * sizeof(int16_t) + M * sizeof(int16_t); // ifm + broadcast payload
+          tailH2D += (uint64_t)blockW * (M - validLanes) * sizeof(int16_t);
+          readD2H += (uint64_t)blockW * sizeof(int64_t);
+          aggH2D += (uint64_t)blockW * sizeof(int64_t); // acc reset from host
+        }
 
         // Narrowing to int32 wraps modulo 2^32; the final sum is still exact if it fits in int32
         int *partial = &partials[(size_t)(pos * channelGroups + g) * windows];
@@ -1969,7 +1980,8 @@ void conv2ONCNNIm2colBaseline(const std::vector<std::vector<std::vector<int>>> &
       resultMatrix[f][w / outputWidth][w % outputWidth] = summed[w];
   }
 
-  oncnnFreePairObjects(objs);
+  oncnnFreePairObjects(fullObjs);
+  oncnnFreePairObjects(tailObjs);
 
   // In the log line, "acc reset" H2D = aggregateConv H2D, and acc read D2H = partials + aggregateConv D2H
   oncnnGetTrafficLogger().recordLayer(false, Cin, kernelDepth, outputHeight, outputWidth,
